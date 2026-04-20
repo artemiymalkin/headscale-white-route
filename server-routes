@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""server-routes: approve pending Headscale node routes."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+
+ROUTE_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Fa-f:.])((?:\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})|(?:[0-9A-Fa-f:]+/\d{1,3}))(?![0-9A-Fa-f:.])"
+)
+ANSI_ESCAPE_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
+
+
+class ServerRoutesError(Exception):
+    """Application-level error."""
+
+
+@dataclass(frozen=True)
+class RouteNode:
+    id: str
+    hostname: str
+    approved: tuple[str, ...]
+    available: tuple[str, ...]
+    pending: tuple[str, ...]
+
+
+@dataclass
+class _RowBuffer:
+    node_id: str
+    hostname: str
+    approved_chunks: list[str]
+    available_chunks: list[str]
+
+    def add(self, approved_cell: str, available_cell: str) -> None:
+        if approved_cell.strip():
+            self.approved_chunks.append(approved_cell)
+        if available_cell.strip():
+            self.available_chunks.append(available_cell)
+
+    def finalize(self) -> RouteNode:
+        approved = _parse_routes_from_chunks(self.approved_chunks, context=self._context("approved"))
+        available = _parse_routes_from_chunks(self.available_chunks, context=self._context("available"))
+        approved = tuple(_dedupe_preserve_order(approved))
+        available = tuple(_dedupe_preserve_order(available))
+        approved_set = set(approved)
+        pending = tuple(route for route in available if route not in approved_set)
+        return RouteNode(
+            id=self.node_id,
+            hostname=self.hostname,
+            approved=approved,
+            available=available,
+            pending=pending,
+        )
+
+    def _context(self, column: str) -> str:
+        return f"node {self.node_id or '?'} {self.hostname or '?'} ({column})"
+
+
+def _warn(message: str) -> None:
+    print(f"Warning: {message}", file=sys.stderr)
+
+
+def _error(message: str) -> int:
+    print(f"Error: {message}", file=sys.stderr)
+    return 1
+
+
+def _dedupe_preserve_order(values: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def _normalize_route(raw_value: str, *, context: str) -> str | None:
+    value = raw_value.strip().strip("[](){}")
+    if not value or value.lower() in {"-", "none", "(none)", "n/a", "na"}:
+        return None
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        _warn(f"skipping invalid route {value!r} in {context}")
+        return None
+
+
+def _parse_routes_from_text(text: str, *, context: str) -> list[str]:
+    routes: list[str] = []
+    for candidate in ROUTE_CANDIDATE_RE.findall(text):
+        normalized = _normalize_route(candidate, context=context)
+        if normalized is not None:
+            routes.append(normalized)
+    return _dedupe_preserve_order(routes)
+
+
+def _parse_routes_from_chunks(chunks: Sequence[str], *, context: str) -> list[str]:
+    compact = "".join(chunk.strip() for chunk in chunks if chunk.strip())
+    spaced = " ".join(chunk.strip() for chunk in chunks if chunk.strip())
+    candidates: list[str] = []
+    if compact:
+        candidates.extend(_parse_routes_from_text(compact, context=context))
+    if spaced and spaced != compact:
+        candidates.extend(_parse_routes_from_text(spaced, context=context))
+    return _dedupe_preserve_order(candidates)
+
+
+def _run_headscale(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(list(args), capture_output=True, text=True, check=False)
+    except FileNotFoundError as exc:
+        raise ServerRoutesError(f"headscale command not found: {exc}") from exc
+
+
+def _command_text(args: Sequence[str]) -> str:
+    return " ".join(shlex.quote(part) for part in args)
+
+
+def _failure_message(command_text: str, proc: subprocess.CompletedProcess[str]) -> str:
+    parts = [f"{command_text} failed (exit {proc.returncode})"]
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
+    if stdout:
+        parts.append(f"stdout:\n{stdout}")
+    if stderr:
+        parts.append(f"stderr:\n{stderr}")
+    return "\n".join(parts)
+
+
+def _load_list_routes() -> list[RouteNode]:
+    command = ["headscale", "nodes", "list-routes"]
+    proc = _run_headscale(command)
+    if proc.returncode != 0:
+        raise ServerRoutesError(_failure_message(_command_text(command), proc))
+    return _parse_list_routes_output(_strip_ansi(proc.stdout))
+
+
+def _find_header_line(lines: Sequence[str]) -> tuple[int, str]:
+    for index, line in enumerate(lines):
+        normalized = re.sub(r"[^a-z0-9]+", " ", line.strip().lower())
+        tokens = normalized.split()
+        if {"id", "hostname"}.issubset(tokens) and any(token.startswith("approved") for token in tokens) and any(
+            token.startswith("available") for token in tokens
+        ):
+            return index, line
+    raise ServerRoutesError("Unable to find a parseable list-routes table header.")
+
+
+def _is_separator_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and not any(ch.isalnum() for ch in stripped)
+
+
+def _canonical_header_name(raw_name: str) -> str | None:
+    name = raw_name.strip().lower()
+    if name == "id":
+        return "id"
+    if name == "hostname":
+        return "hostname"
+    if name.startswith("approved"):
+        return "approved"
+    if name.startswith("available"):
+        return "available"
+    if name.startswith("serving"):
+        return "serving"
+    return None
+
+
+def _header_positions(header_line: str) -> tuple[dict[str, int], list[int]]:
+    positions: dict[str, int] = {}
+    ordered_starts: list[int] = []
+    for match in re.finditer(r"\S+", header_line):
+        canonical = _canonical_header_name(match.group(0))
+        if canonical is None or canonical in positions:
+            continue
+        positions[canonical] = match.start()
+        ordered_starts.append(match.start())
+    ordered_starts.sort()
+    return positions, ordered_starts
+
+
+def _slice_cells(line: str, starts: Sequence[int]) -> list[str]:
+    cells: list[str] = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else None
+        cells.append(line[start:end].strip() if end is not None else line[start:].strip())
+    return cells
+
+
+def _parse_fixed_width_table(lines: Sequence[str], header_index: int, header_line: str) -> list[RouteNode]:
+    positions, ordered_starts = _header_positions(header_line)
+    required = ["id", "hostname", "approved", "available"]
+    missing = [name for name in required if name not in positions]
+    if missing:
+        raise ServerRoutesError(f"Unable to locate table columns: {', '.join(missing)}")
+
+    available_start = positions["available"]
+    next_after_available = next((start for start in ordered_starts if start > available_start), None)
+    slice_starts = [positions["id"], positions["hostname"], positions["approved"], positions["available"]]
+    if next_after_available is not None:
+        slice_starts.append(next_after_available)
+    nodes: list[RouteNode] = []
+    current: _RowBuffer | None = None
+
+    for line in lines[header_index + 1 :]:
+        if not line.strip() or _is_separator_line(line):
+            continue
+        if re.sub(r"\s+", " ", line.strip().lower()).startswith("id ") and "hostname" in line.lower():
+            continue
+
+        cells = _slice_cells(line, slice_starts)
+        node_id, hostname, approved_cell, available_cell = cells[:4]
+        if node_id or hostname:
+            if current is not None:
+                nodes.append(current.finalize())
+            current = _RowBuffer(node_id=node_id, hostname=hostname, approved_chunks=[], available_chunks=[])
+        if current is None:
+            continue
+        current.add(approved_cell, available_cell)
+
+    if current is not None:
+        nodes.append(current.finalize())
+    return nodes
+
+
+def _parse_pipe_table(lines: Sequence[str], header_index: int, header_line: str) -> list[RouteNode]:
+    header_cells = [_canonical_header_name(cell) for cell in header_line.split("|")]
+    columns = {name: index for index, name in enumerate(header_cells) if name}
+    required = ["id", "hostname", "approved", "available"]
+    missing = [name for name in required if name not in columns]
+    if missing:
+        raise ServerRoutesError(f"Unable to locate table columns: {', '.join(missing)}")
+
+    nodes: list[RouteNode] = []
+    current: _RowBuffer | None = None
+
+    for line in lines[header_index + 1 :]:
+        if not line.strip() or _is_separator_line(line):
+            continue
+        if "|" not in line:
+            continue
+        cells = [cell.strip() for cell in line.split("|")]
+        if len(cells) < len(header_cells):
+            cells.extend([""] * (len(header_cells) - len(cells)))
+
+        node_id = cells[columns["id"]] if columns["id"] < len(cells) else ""
+        hostname = cells[columns["hostname"]] if columns["hostname"] < len(cells) else ""
+        approved_cell = cells[columns["approved"]] if columns["approved"] < len(cells) else ""
+        available_cell = cells[columns["available"]] if columns["available"] < len(cells) else ""
+
+        if node_id or hostname:
+            if current is not None:
+                nodes.append(current.finalize())
+            current = _RowBuffer(node_id=node_id, hostname=hostname, approved_chunks=[], available_chunks=[])
+        if current is None:
+            continue
+        current.add(approved_cell, available_cell)
+
+    if current is not None:
+        nodes.append(current.finalize())
+    return nodes
+
+
+def _parse_list_routes_output(output: str) -> list[RouteNode]:
+    lines = output.splitlines()
+    header_index, header_line = _find_header_line(lines)
+    if "|" in header_line:
+        return _parse_pipe_table(lines, header_index, header_line)
+    return _parse_fixed_width_table(lines, header_index, header_line)
+
+
+def _find_node(nodes: Sequence[RouteNode], identifier: str) -> RouteNode:
+    ident = identifier.strip()
+    id_matches = [node for node in nodes if node.id == ident]
+    hostname_matches = [node for node in nodes if node.hostname == ident]
+    if ident != ident.lower():
+        hostname_matches.extend(node for node in nodes if node.hostname.lower() == ident.lower() and node not in hostname_matches)
+
+    all_matches = _dedupe_preserve_order([*id_matches, *hostname_matches])
+    if not all_matches:
+        raise ServerRoutesError(f"Node not found: {identifier}")
+    if len(all_matches) > 1:
+        choices = ", ".join(f"{node.id}:{node.hostname}" for node in all_matches)
+        raise ServerRoutesError(f"Ambiguous identifier {identifier!r}; matches: {choices}")
+    return all_matches[0]
+
+
+def _format_routes(routes: Sequence[str]) -> str:
+    return ",".join(routes)
+
+
+def _print_node_summary(node: RouteNode) -> None:
+    print(f"{node.id} {node.hostname}")
+    if not node.pending:
+        print("  pending: (none)")
+        return
+    print("  pending:")
+    for route in node.pending:
+        print(f"  - {route}")
+
+
+def _approve_node(node: RouteNode, *, dry_run: bool) -> int:
+    if not node.pending:
+        print(f"No pending routes for {node.id} {node.hostname}.")
+        return 0
+    if not node.id.isdigit():
+        return _error(f"Parsed node ID is not numeric: {node.id!r}")
+
+    desired_routes = tuple(_dedupe_preserve_order(node.available))
+    if not desired_routes:
+        return _error(f"No available routes to approve for {node.id} {node.hostname}.")
+
+    command = [
+        "headscale",
+        "nodes",
+        "approve-routes",
+        "--identifier",
+        node.id,
+        f"--routes={_format_routes(desired_routes)}",
+    ]
+    print(f"Node: {node.id} {node.hostname}")
+    print("Pending routes:")
+    for route in node.pending:
+        print(f"- {route}")
+    print()
+    print("Routes to keep approved:")
+    for route in desired_routes:
+        print(f"- {route}")
+    print()
+    print(("Would run:" if dry_run else "Running:") + f" {_command_text(command)}")
+
+    if dry_run:
+        return 0
+
+    proc = _run_headscale(command)
+    if proc.returncode != 0:
+        return _error(_failure_message(_command_text(command), proc))
+
+    print(f"Approved {len(desired_routes)} total route(s) for {node.id} {node.hostname}.")
+    return 0
+
+
+def handle_list(args: argparse.Namespace) -> int:
+    try:
+        nodes = _load_list_routes()
+    except ServerRoutesError as exc:
+        return _error(str(exc))
+
+    pending_nodes = [node for node in nodes if node.pending]
+    if not pending_nodes:
+        print("No pending routes.")
+        return 0
+
+    for index, node in enumerate(pending_nodes):
+        if index:
+            print()
+        _print_node_summary(node)
+    return 0
+
+
+def handle_approve(args: argparse.Namespace) -> int:
+    try:
+        nodes = _load_list_routes()
+        node = _find_node(nodes, args.identifier)
+    except ServerRoutesError as exc:
+        return _error(str(exc))
+    return _approve_node(node, dry_run=args.dry_run)
+
+
+def handle_approve_all(args: argparse.Namespace) -> int:
+    try:
+        nodes = _load_list_routes()
+    except ServerRoutesError as exc:
+        return _error(str(exc))
+
+    pending_nodes = [node for node in nodes if node.pending]
+    if not pending_nodes:
+        print("No pending routes.")
+        return 0
+
+    if not args.dry_run and not args.yes:
+        return _error("approve-all requires --yes (or use --dry-run first).")
+
+    had_error = False
+    for index, node in enumerate(pending_nodes):
+        if index:
+            print()
+        result = _approve_node(node, dry_run=args.dry_run)
+        if result != 0:
+            had_error = True
+    return 1 if had_error else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the headscale command without executing it",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="server-routes",
+        description="Approve pending Headscale routes proposed by nodes.",
+        parents=[common],
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = subparsers.add_parser("list", parents=[common], help="show nodes with pending routes")
+    list_parser.set_defaults(func=handle_list)
+
+    approve_parser = subparsers.add_parser(
+        "approve",
+        parents=[common],
+        help="approve pending routes for one node",
+    )
+    approve_parser.add_argument("identifier", help="node ID or hostname from headscale nodes list-routes")
+    approve_parser.set_defaults(func=handle_approve)
+
+    approve_all_parser = subparsers.add_parser(
+        "approve-all",
+        parents=[common],
+        help="approve pending routes for all nodes",
+    )
+    approve_all_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm bulk approval for all nodes with pending routes",
+    )
+    approve_all_parser.set_defaults(func=handle_approve_all)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        return _error("Interrupted")
+    except ServerRoutesError as exc:
+        return _error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
