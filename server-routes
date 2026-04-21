@@ -1,17 +1,39 @@
 #!/usr/bin/env python3
-"""server-routes: approve pending Headscale node routes."""
+"""server-routes: approve pending Headscale node routes and sync ACL policy."""
 
 from __future__ import annotations
 
 import argparse
+import difflib
 import ipaddress
+import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
-from typing import Iterable, Sequence
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Sequence
 
+
+DEFAULT_CONFIG_PATH = Path("/etc/server-routes/config.yml")
+DEFAULT_POLICY_PATH = Path("/etc/headscale/policy.hujson")
+DEFAULT_BACKUP_DIR = Path("/etc/headscale/backups")
+DEFAULT_MARKER_START = "SERVER-ROUTE-ACL-START"
+DEFAULT_MARKER_END = "SERVER-ROUTE-ACL-END"
+DEFAULT_EXCLUDE_CIDRS = (
+    "0.0.0.0/0",
+    "::/0",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+)
+DEFAULT_ACL_SRC = ("group:main", "group:default")
+DEFAULT_INCLUDE_STATES = ("approved", "serving")
 
 ROUTE_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Fa-f:.])((?:\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})|(?:[0-9A-Fa-f:]+/\d{1,3}))(?![0-9A-Fa-f:.])"
@@ -24,12 +46,70 @@ class ServerRoutesError(Exception):
 
 
 @dataclass(frozen=True)
+class HeadscaleConfig:
+    policy_path: Path = DEFAULT_POLICY_PATH
+    service_name: str = "headscale"
+    restart_command: str = "systemctl restart {service_name}"
+    validation_command: str = "headscale policy check -f {policy_path}"
+
+
+@dataclass(frozen=True)
+class RoutesConfig:
+    include_nodes: tuple[str, ...] = ()
+    include_tags: tuple[str, ...] = ()
+    exclude_tags: tuple[str, ...] = ("tag:exit",)
+    exclude_cidrs: tuple[str, ...] = DEFAULT_EXCLUDE_CIDRS
+
+
+@dataclass(frozen=True)
+class ACLConfig:
+    enabled: bool = True
+    src: tuple[str, ...] = DEFAULT_ACL_SRC
+    marker_start: str = DEFAULT_MARKER_START
+    marker_end: str = DEFAULT_MARKER_END
+    include_states: tuple[str, ...] = DEFAULT_INCLUDE_STATES
+    backup_dir: Path = DEFAULT_BACKUP_DIR
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    headscale: HeadscaleConfig = HeadscaleConfig()
+    routes: RoutesConfig = RoutesConfig()
+    acl: ACLConfig = ACLConfig()
+
+
+@dataclass(frozen=True)
 class RouteNode:
     id: str
     hostname: str
+    tags: tuple[str, ...]
     approved: tuple[str, ...]
     available: tuple[str, ...]
+    serving: tuple[str, ...]
     pending: tuple[str, ...]
+
+    def with_approved_available(self) -> "RouteNode":
+        approved = tuple(_dedupe_preserve_order(self.available))
+        return RouteNode(
+            id=self.id,
+            hostname=self.hostname,
+            tags=self.tags,
+            approved=approved,
+            available=self.available,
+            serving=self.serving,
+            pending=(),
+        )
+
+    def routes_for_states(self, states: Sequence[str]) -> tuple[str, ...]:
+        values: list[str] = []
+        for state in states:
+            if state == "available":
+                values.extend(self.available)
+            elif state == "approved":
+                values.extend(self.approved)
+            elif state == "serving":
+                values.extend(self.serving)
+        return tuple(_dedupe_preserve_order(values))
 
 
 @dataclass
@@ -38,34 +118,56 @@ class _RowBuffer:
     hostname: str
     approved_chunks: list[str]
     available_chunks: list[str]
+    serving_chunks: list[str]
 
-    def add(self, approved_cell: str, available_cell: str) -> None:
+    def add(self, approved_cell: str, available_cell: str, serving_cell: str) -> None:
         if approved_cell.strip():
             self.approved_chunks.append(approved_cell)
         if available_cell.strip():
             self.available_chunks.append(available_cell)
-
-    def finalize(self) -> RouteNode:
-        approved = _parse_routes_from_chunks(self.approved_chunks, context=self._context("approved"))
-        available = _parse_routes_from_chunks(self.available_chunks, context=self._context("available"))
-        approved = tuple(_dedupe_preserve_order(approved))
-        available = tuple(_dedupe_preserve_order(available))
-        approved_set = set(approved)
-        pending = tuple(route for route in available if route not in approved_set)
-        return RouteNode(
-            id=self.node_id,
-            hostname=self.hostname,
-            approved=approved,
-            available=available,
-            pending=pending,
-        )
-
-    def _context(self, column: str) -> str:
-        return f"node {self.node_id or '?'} {self.hostname or '?'} ({column})"
+        if serving_cell.strip():
+            self.serving_chunks.append(serving_cell)
 
 
-def _warn(message: str) -> None:
-    print(f"Warning: {message}", file=sys.stderr)
+@dataclass
+class WarningTracker:
+    messages: list[str] = field(default_factory=list)
+
+    def warn(self, message: str) -> None:
+        self.messages.append(message)
+        print(f"Warning: {message}", file=sys.stderr)
+
+
+@dataclass(frozen=True)
+class ApprovalResult:
+    node_id: str
+    hostname: str
+    pending_routes: tuple[str, ...]
+    desired_routes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExcludedNode:
+    node: RouteNode
+    reason: str
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    route: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ApplyPlan:
+    eligible_nodes: tuple[RouteNode, ...]
+    excluded_nodes: tuple[ExcludedNode, ...]
+    approval_results: tuple[ApprovalResult, ...]
+    discovered_routes: tuple[str, ...]
+    included_routes: tuple[str, ...]
+    excluded_routes: tuple[RouteDecision, ...]
+    policy_before: str
+    policy_after: str
 
 
 def _error(message: str) -> int:
@@ -87,42 +189,212 @@ def _strip_ansi(text: str) -> str:
     return ANSI_ESCAPE_RE.sub("", text)
 
 
-def _normalize_route(raw_value: str, *, context: str) -> str | None:
-    value = raw_value.strip().strip("[](){}")
-    if not value or value.lower() in {"-", "none", "(none)", "n/a", "na"}:
+def _strip_quotes(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def _parse_scalar(value: str) -> Any:
+    text = _strip_quotes(value.strip())
+    lowered = text.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered == "null":
         return None
+    if re.fullmatch(r"-?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            pass
+    return text
+
+
+def _parse_simple_yaml(text: str) -> dict[str, Any]:
+    raw_lines = text.splitlines()
+    entries: list[tuple[int, str, int]] = []
+    for line_number, raw_line in enumerate(raw_lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "\t" in raw_line:
+            raise ServerRoutesError(f"Tabs are not supported in config (line {line_number}).")
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        entries.append((indent, raw_line.strip(), line_number))
+
+    def parse_block(index: int, indent: int) -> tuple[Any, int]:
+        if index >= len(entries):
+            raise ServerRoutesError("Unexpected end of config while parsing block.")
+        _, content, line_number = entries[index]
+        if content.startswith("- "):
+            return parse_list(index, indent)
+        if ":" in content:
+            return parse_dict(index, indent)
+        raise ServerRoutesError(f"Invalid config line {line_number}: {content}")
+
+    def parse_dict(index: int, indent: int) -> tuple[dict[str, Any], int]:
+        result: dict[str, Any] = {}
+        while index < len(entries):
+            current_indent, content, line_number = entries[index]
+            if current_indent < indent:
+                break
+            if current_indent > indent:
+                raise ServerRoutesError(f"Unexpected indentation at line {line_number}: {content}")
+            if content.startswith("- "):
+                break
+            if ":" not in content:
+                raise ServerRoutesError(f"Invalid mapping line {line_number}: {content}")
+            key, value = content.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+            index += 1
+            if value:
+                result[key] = _parse_scalar(value)
+                continue
+            if index < len(entries) and entries[index][0] > current_indent:
+                child, index = parse_block(index, entries[index][0])
+                result[key] = child
+            else:
+                result[key] = {}
+        return result, index
+
+    def parse_list(index: int, indent: int) -> tuple[list[Any], int]:
+        result: list[Any] = []
+        while index < len(entries):
+            current_indent, content, line_number = entries[index]
+            if current_indent < indent:
+                break
+            if current_indent > indent:
+                raise ServerRoutesError(f"Unexpected indentation at line {line_number}: {content}")
+            if not content.startswith("- "):
+                break
+            value = content[2:].strip()
+            index += 1
+            if value:
+                result.append(_parse_scalar(value))
+                continue
+            if index < len(entries) and entries[index][0] > current_indent:
+                child, index = parse_block(index, entries[index][0])
+                result.append(child)
+            else:
+                result.append(None)
+        return result, index
+
+    if not entries:
+        return {}
+    parsed, next_index = parse_block(0, entries[0][0])
+    if next_index != len(entries):
+        line_number = entries[next_index][2]
+        raise ServerRoutesError(f"Unable to parse config near line {line_number}.")
+    if not isinstance(parsed, dict):
+        raise ServerRoutesError("Top-level config must be a mapping.")
+    return parsed
+
+
+def _normalize_string_list(value: Any, *, field_name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, list):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    if isinstance(value, str) and value.strip():
+        return (value.strip(),)
+    raise ServerRoutesError(f"Config field {field_name} must be a string or list of strings.")
+
+
+def _normalize_cidrs(values: Iterable[str], *, field_name: str) -> tuple[str, ...]:
+    result: list[str] = []
+    for value in values:
+        try:
+            result.append(str(ipaddress.ip_network(str(value).strip(), strict=False)))
+        except ValueError as exc:
+            raise ServerRoutesError(f"Invalid CIDR in {field_name}: {value}") from exc
+    return tuple(_dedupe_preserve_order(result))
+
+
+def _normalize_states(values: Iterable[str]) -> tuple[str, ...]:
+    allowed = {"available", "approved", "serving"}
+    states: list[str] = []
+    for value in values:
+        state = str(value).strip().lower()
+        if state not in allowed:
+            raise ServerRoutesError(f"Unsupported ACL route state: {value}")
+        states.append(state)
+    return tuple(_dedupe_preserve_order(states))
+
+
+def _build_config(raw_config: dict[str, Any]) -> AppConfig:
+    headscale_raw = raw_config.get("headscale") if isinstance(raw_config.get("headscale"), dict) else {}
+    routes_raw = raw_config.get("routes") if isinstance(raw_config.get("routes"), dict) else {}
+    acl_raw = raw_config.get("acl") if isinstance(raw_config.get("acl"), dict) else {}
+
+    headscale = HeadscaleConfig(
+        policy_path=Path(str(headscale_raw.get("policy_path", DEFAULT_POLICY_PATH))),
+        service_name=str(headscale_raw.get("service_name", "headscale")).strip() or "headscale",
+        restart_command=str(headscale_raw.get("restart_command", "systemctl restart {service_name}")),
+        validation_command=str(headscale_raw.get("validation_command", "headscale policy check -f {policy_path}")),
+    )
+
+    include_nodes = tuple(item.lower() for item in _normalize_string_list(routes_raw.get("include_nodes"), field_name="routes.include_nodes"))
+    include_tags = _normalize_string_list(routes_raw.get("include_tags"), field_name="routes.include_tags")
+    exclude_tags = (
+        _normalize_string_list(routes_raw.get("exclude_tags"), field_name="routes.exclude_tags")
+        if "exclude_tags" in routes_raw
+        else ("tag:exit",)
+    )
+    exclude_cidrs = _normalize_cidrs(
+        _normalize_string_list(routes_raw.get("exclude_cidrs", list(DEFAULT_EXCLUDE_CIDRS)), field_name="routes.exclude_cidrs"),
+        field_name="routes.exclude_cidrs",
+    )
+    routes = RoutesConfig(
+        include_nodes=include_nodes,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        exclude_cidrs=exclude_cidrs,
+    )
+
+    acl = ACLConfig(
+        enabled=bool(acl_raw.get("enabled", True)),
+        src=(
+            _normalize_string_list(acl_raw.get("src"), field_name="acl.src")
+            if "src" in acl_raw
+            else DEFAULT_ACL_SRC
+        ),
+        marker_start=str(acl_raw.get("marker_start", DEFAULT_MARKER_START)).strip() or DEFAULT_MARKER_START,
+        marker_end=str(acl_raw.get("marker_end", DEFAULT_MARKER_END)).strip() or DEFAULT_MARKER_END,
+        include_states=(
+            _normalize_states(_normalize_string_list(acl_raw.get("include_states"), field_name="acl.include_states"))
+            if "include_states" in acl_raw
+            else DEFAULT_INCLUDE_STATES
+        ),
+        backup_dir=Path(str(acl_raw.get("backup_dir", DEFAULT_BACKUP_DIR))),
+    )
+
+    return AppConfig(headscale=headscale, routes=routes, acl=acl)
+
+
+def load_config(path: Path, warnings: WarningTracker) -> AppConfig:
+    if not path.exists():
+        warnings.warn(f"Config file not found at {path}; using built-in defaults.")
+        return AppConfig()
     try:
-        return str(ipaddress.ip_network(value, strict=False))
-    except ValueError:
-        _warn(f"skipping invalid route {value!r} in {context}")
-        return None
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ServerRoutesError(f"Unable to read config file {path}: {exc}") from exc
+    raw_config = _parse_simple_yaml(raw_text)
+    return _build_config(raw_config)
 
 
-def _parse_routes_from_text(text: str, *, context: str) -> list[str]:
-    routes: list[str] = []
-    for candidate in ROUTE_CANDIDATE_RE.findall(text):
-        normalized = _normalize_route(candidate, context=context)
-        if normalized is not None:
-            routes.append(normalized)
-    return _dedupe_preserve_order(routes)
-
-
-def _parse_routes_from_chunks(chunks: Sequence[str], *, context: str) -> list[str]:
-    compact = "".join(chunk.strip() for chunk in chunks if chunk.strip())
-    spaced = " ".join(chunk.strip() for chunk in chunks if chunk.strip())
-    candidates: list[str] = []
-    if compact:
-        candidates.extend(_parse_routes_from_text(compact, context=context))
-    if spaced and spaced != compact:
-        candidates.extend(_parse_routes_from_text(spaced, context=context))
-    return _dedupe_preserve_order(candidates)
-
-
-def _run_headscale(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def _run_command(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(list(args), capture_output=True, text=True, check=False)
     except FileNotFoundError as exc:
-        raise ServerRoutesError(f"headscale command not found: {exc}") from exc
+        raise ServerRoutesError(f"Command not found: {args[0]} ({exc})") from exc
+
+
+def _run_headscale(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return _run_command(args)
 
 
 def _command_text(args: Sequence[str]) -> str:
@@ -140,12 +412,165 @@ def _failure_message(command_text: str, proc: subprocess.CompletedProcess[str]) 
     return "\n".join(parts)
 
 
-def _load_list_routes() -> list[RouteNode]:
-    command = ["headscale", "nodes", "list-routes"]
+def _normalize_route(raw_value: str, *, context: str, warnings: WarningTracker | None = None) -> str | None:
+    value = raw_value.strip().strip("[](){}")
+    if not value or value.lower() in {"-", "none", "(none)", "n/a", "na"}:
+        return None
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        if warnings is not None:
+            warnings.warn(f"skipping invalid route {value!r} in {context}")
+        else:
+            print(f"Warning: skipping invalid route {value!r} in {context}", file=sys.stderr)
+        return None
+
+
+def _parse_routes_from_text(text: str, *, context: str, warnings: WarningTracker | None = None) -> list[str]:
+    routes: list[str] = []
+    for candidate in ROUTE_CANDIDATE_RE.findall(text):
+        normalized = _normalize_route(candidate, context=context, warnings=warnings)
+        if normalized is not None:
+            routes.append(normalized)
+    return _dedupe_preserve_order(routes)
+
+
+def _parse_routes_from_chunks(chunks: Sequence[str], *, context: str, warnings: WarningTracker | None = None) -> list[str]:
+    compact = "".join(chunk.strip() for chunk in chunks if chunk.strip())
+    spaced = " ".join(chunk.strip() for chunk in chunks if chunk.strip())
+    candidates: list[str] = []
+    if compact:
+        candidates.extend(_parse_routes_from_text(compact, context=context, warnings=warnings))
+    if spaced and spaced != compact:
+        candidates.extend(_parse_routes_from_text(spaced, context=context, warnings=warnings))
+    return _dedupe_preserve_order(candidates)
+
+
+def _buffer_to_node(buffer: _RowBuffer, warnings: WarningTracker) -> RouteNode:
+    approved = tuple(_parse_routes_from_chunks(buffer.approved_chunks, context=f"node {buffer.hostname} approved", warnings=warnings))
+    available = tuple(_parse_routes_from_chunks(buffer.available_chunks, context=f"node {buffer.hostname} available", warnings=warnings))
+    serving = tuple(_parse_routes_from_chunks(buffer.serving_chunks, context=f"node {buffer.hostname} serving", warnings=warnings))
+    pending = tuple(route for route in available if route not in set(approved))
+    return RouteNode(
+        id=buffer.node_id,
+        hostname=buffer.hostname,
+        tags=(),
+        approved=approved,
+        available=available,
+        serving=serving,
+        pending=pending,
+    )
+
+
+def _extract_json_items(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("nodes", "Nodes", "items", "Items", "data", "Data"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+        if any(key in payload for key in ("id", "ID", "name", "given_name", "givenName")):
+            return [payload]
+    raise ServerRoutesError("Unable to parse Headscale JSON node list.")
+
+
+def _extract_string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        result: list[str] = []
+        for item in value:
+            if isinstance(item, (str, int, float)):
+                text = str(item).strip()
+                if text:
+                    result.append(text)
+            elif isinstance(item, dict):
+                for key in ("tag", "name", "value"):
+                    if key in item and str(item[key]).strip():
+                        result.append(str(item[key]).strip())
+                        break
+        return _dedupe_preserve_order(result)
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    return []
+
+
+def _extract_routes_from_value(value: Any, *, context: str, warnings: WarningTracker) -> list[str]:
+    routes: list[str] = []
+    if value is None:
+        return routes
+    if isinstance(value, str):
+        return _parse_routes_from_text(value, context=context, warnings=warnings)
+    if isinstance(value, list):
+        for item in value:
+            routes.extend(_extract_routes_from_value(item, context=context, warnings=warnings))
+        return _dedupe_preserve_order(routes)
+    if isinstance(value, dict):
+        for key in ("route", "Route", "prefix", "Prefix", "cidr", "CIDR"):
+            if key in value:
+                routes.extend(_extract_routes_from_value(value[key], context=context, warnings=warnings))
+        if routes:
+            return _dedupe_preserve_order(routes)
+        for item in value.values():
+            routes.extend(_extract_routes_from_value(item, context=context, warnings=warnings))
+        return _dedupe_preserve_order(routes)
+    return routes
+
+
+def _first_string(mapping: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        if key in mapping:
+            value = mapping[key]
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def _node_from_mapping(mapping: dict[str, Any], warnings: WarningTracker) -> RouteNode:
+    node_id = _first_string(mapping, "id", "ID")
+    hostname = _first_string(mapping, "given_name", "givenName", "name", "Name", "hostname", "Hostname") or f"node-{node_id or 'unknown'}"
+    tags: list[str] = []
+    for key in ("tags", "Tags", "valid_tags", "validTags", "forced_tags", "forcedTags"):
+        tags.extend(_extract_string_list(mapping.get(key)))
+    approved: list[str] = []
+    for key in ("approved_routes", "approvedRoutes", "ApprovedRoutes"):
+        approved.extend(_extract_routes_from_value(mapping.get(key), context=f"node {hostname} approved", warnings=warnings))
+    available: list[str] = []
+    for key in ("available_routes", "availableRoutes", "AvailableRoutes"):
+        available.extend(_extract_routes_from_value(mapping.get(key), context=f"node {hostname} available", warnings=warnings))
+    serving: list[str] = []
+    for key in ("subnet_routes", "subnetRoutes", "SubnetRoutes", "serving_routes", "servingRoutes", "primary_routes", "primaryRoutes"):
+        serving.extend(_extract_routes_from_value(mapping.get(key), context=f"node {hostname} serving", warnings=warnings))
+    approved_tuple = tuple(_dedupe_preserve_order(approved))
+    available_tuple = tuple(_dedupe_preserve_order(available))
+    serving_tuple = tuple(_dedupe_preserve_order(serving))
+    approved_set = set(approved_tuple)
+    pending = tuple(route for route in available_tuple if route not in approved_set)
+    return RouteNode(
+        id=node_id,
+        hostname=hostname,
+        tags=tuple(_dedupe_preserve_order(tags)),
+        approved=approved_tuple,
+        available=available_tuple,
+        serving=serving_tuple,
+        pending=pending,
+    )
+
+
+def _load_nodes_from_json(command: Sequence[str], warnings: WarningTracker, *, route_only: bool) -> tuple[list[RouteNode], bool]:
     proc = _run_headscale(command)
     if proc.returncode != 0:
         raise ServerRoutesError(_failure_message(_command_text(command), proc))
-    return _parse_list_routes_output(_strip_ansi(proc.stdout))
+    payload = json.loads(_strip_ansi(proc.stdout))
+    nodes = [_node_from_mapping(item, warnings) for item in _extract_json_items(payload)]
+    if route_only:
+        nodes = [node for node in nodes if node.approved or node.available or node.serving]
+    has_tags = any(node.tags for node in nodes)
+    return nodes, has_tags
 
 
 def _find_header_line(lines: Sequence[str]) -> tuple[int, str]:
@@ -200,18 +625,19 @@ def _slice_cells(line: str, starts: Sequence[int]) -> list[str]:
     return cells
 
 
-def _parse_fixed_width_table(lines: Sequence[str], header_index: int, header_line: str) -> list[RouteNode]:
+def _parse_fixed_width_table(lines: Sequence[str], header_index: int, header_line: str, warnings: WarningTracker) -> list[RouteNode]:
     positions, ordered_starts = _header_positions(header_line)
     required = ["id", "hostname", "approved", "available"]
     missing = [name for name in required if name not in positions]
     if missing:
         raise ServerRoutesError(f"Unable to locate table columns: {', '.join(missing)}")
-
-    available_start = positions["available"]
-    next_after_available = next((start for start in ordered_starts if start > available_start), None)
     slice_starts = [positions["id"], positions["hostname"], positions["approved"], positions["available"]]
-    if next_after_available is not None:
-        slice_starts.append(next_after_available)
+    if "serving" in positions:
+        serving_start = positions["serving"]
+        next_after_serving = next((start for start in ordered_starts if start > serving_start), None)
+        slice_starts.append(serving_start)
+        if next_after_serving is not None:
+            slice_starts.append(next_after_serving)
     nodes: list[RouteNode] = []
     current: _RowBuffer | None = None
 
@@ -220,23 +646,32 @@ def _parse_fixed_width_table(lines: Sequence[str], header_index: int, header_lin
             continue
         if re.sub(r"\s+", " ", line.strip().lower()).startswith("id ") and "hostname" in line.lower():
             continue
-
         cells = _slice_cells(line, slice_starts)
-        node_id, hostname, approved_cell, available_cell = cells[:4]
+        node_id = cells[0] if len(cells) > 0 else ""
+        hostname = cells[1] if len(cells) > 1 else ""
+        approved_cell = cells[2] if len(cells) > 2 else ""
+        available_cell = cells[3] if len(cells) > 3 else ""
+        serving_cell = cells[4] if len(cells) > 4 else ""
         if node_id or hostname:
             if current is not None:
-                nodes.append(current.finalize())
-            current = _RowBuffer(node_id=node_id, hostname=hostname, approved_chunks=[], available_chunks=[])
+                nodes.append(_buffer_to_node(current, warnings))
+            current = _RowBuffer(
+                node_id=node_id,
+                hostname=hostname,
+                approved_chunks=[],
+                available_chunks=[],
+                serving_chunks=[],
+            )
         if current is None:
             continue
-        current.add(approved_cell, available_cell)
+        current.add(approved_cell, available_cell, serving_cell)
 
     if current is not None:
-        nodes.append(current.finalize())
+        nodes.append(_buffer_to_node(current, warnings))
     return nodes
 
 
-def _parse_pipe_table(lines: Sequence[str], header_index: int, header_line: str) -> list[RouteNode]:
+def _parse_pipe_table(lines: Sequence[str], header_index: int, header_line: str, warnings: WarningTracker) -> list[RouteNode]:
     header_cells = [_canonical_header_name(cell) for cell in header_line.split("|")]
     columns = {name: index for index, name in enumerate(header_cells) if name}
     required = ["id", "hostname", "approved", "available"]
@@ -246,7 +681,7 @@ def _parse_pipe_table(lines: Sequence[str], header_index: int, header_line: str)
 
     nodes: list[RouteNode] = []
     current: _RowBuffer | None = None
-
+    serving_index = columns.get("serving")
     for line in lines[header_index + 1 :]:
         if not line.strip() or _is_separator_line(line):
             continue
@@ -255,31 +690,58 @@ def _parse_pipe_table(lines: Sequence[str], header_index: int, header_line: str)
         cells = [cell.strip() for cell in line.split("|")]
         if len(cells) < len(header_cells):
             cells.extend([""] * (len(header_cells) - len(cells)))
-
         node_id = cells[columns["id"]] if columns["id"] < len(cells) else ""
         hostname = cells[columns["hostname"]] if columns["hostname"] < len(cells) else ""
         approved_cell = cells[columns["approved"]] if columns["approved"] < len(cells) else ""
         available_cell = cells[columns["available"]] if columns["available"] < len(cells) else ""
-
+        serving_cell = cells[serving_index] if serving_index is not None and serving_index < len(cells) else ""
         if node_id or hostname:
             if current is not None:
-                nodes.append(current.finalize())
-            current = _RowBuffer(node_id=node_id, hostname=hostname, approved_chunks=[], available_chunks=[])
+                nodes.append(_buffer_to_node(current, warnings))
+            current = _RowBuffer(
+                node_id=node_id,
+                hostname=hostname,
+                approved_chunks=[],
+                available_chunks=[],
+                serving_chunks=[],
+            )
         if current is None:
             continue
-        current.add(approved_cell, available_cell)
+        current.add(approved_cell, available_cell, serving_cell)
 
     if current is not None:
-        nodes.append(current.finalize())
+        nodes.append(_buffer_to_node(current, warnings))
     return nodes
 
 
-def _parse_list_routes_output(output: str) -> list[RouteNode]:
-    lines = output.splitlines()
+def _load_list_routes_table(warnings: WarningTracker) -> list[RouteNode]:
+    command = ["headscale", "nodes", "list-routes"]
+    proc = _run_headscale(command)
+    if proc.returncode != 0:
+        raise ServerRoutesError(_failure_message(_command_text(command), proc))
+    lines = _strip_ansi(proc.stdout).splitlines()
     header_index, header_line = _find_header_line(lines)
     if "|" in header_line:
-        return _parse_pipe_table(lines, header_index, header_line)
-    return _parse_fixed_width_table(lines, header_index, header_line)
+        return _parse_pipe_table(lines, header_index, header_line, warnings)
+    return _parse_fixed_width_table(lines, header_index, header_line, warnings)
+
+
+def _load_route_nodes(warnings: WarningTracker) -> tuple[list[RouteNode], bool]:
+    errors: list[str] = []
+    for command, route_only in (
+        (["headscale", "nodes", "list-routes", "-o", "json"], False),
+        (["headscale", "nodes", "list", "-o", "json"], True),
+    ):
+        try:
+            nodes, has_tags = _load_nodes_from_json(command, warnings, route_only=route_only)
+            return nodes, has_tags
+        except (ServerRoutesError, json.JSONDecodeError) as exc:
+            errors.append(str(exc))
+    try:
+        return _load_list_routes_table(warnings), False
+    except ServerRoutesError as exc:
+        errors.append(str(exc))
+    raise ServerRoutesError("Unable to load Headscale routes.\n" + "\n".join(errors))
 
 
 def _find_node(nodes: Sequence[RouteNode], identifier: str) -> RouteNode:
@@ -288,7 +750,6 @@ def _find_node(nodes: Sequence[RouteNode], identifier: str) -> RouteNode:
     hostname_matches = [node for node in nodes if node.hostname == ident]
     if ident != ident.lower():
         hostname_matches.extend(node for node in nodes if node.hostname.lower() == ident.lower() and node not in hostname_matches)
-
     all_matches = _dedupe_preserve_order([*id_matches, *hostname_matches])
     if not all_matches:
         raise ServerRoutesError(f"Node not found: {identifier}")
@@ -304,25 +765,20 @@ def _format_routes(routes: Sequence[str]) -> str:
 
 def _print_node_summary(node: RouteNode) -> None:
     print(f"{node.id} {node.hostname}")
-    if not node.pending:
+    if node.pending:
+        print("  pending:")
+        for route in node.pending:
+            print(f"  - {route}")
+    else:
         print("  pending: (none)")
-        return
-    print("  pending:")
-    for route in node.pending:
-        print(f"  - {route}")
 
 
-def _approve_node(node: RouteNode, *, dry_run: bool) -> int:
-    if not node.pending:
-        print(f"No pending routes for {node.id} {node.hostname}.")
-        return 0
+def _approve_node(node: RouteNode, *, dry_run: bool, verbose: bool = True) -> ApprovalResult:
     if not node.id.isdigit():
-        return _error(f"Parsed node ID is not numeric: {node.id!r}")
-
+        raise ServerRoutesError(f"Parsed node ID is not numeric: {node.id!r}")
     desired_routes = tuple(_dedupe_preserve_order(node.available))
-    if not desired_routes:
-        return _error(f"No available routes to approve for {node.id} {node.hostname}.")
-
+    if node.pending and not desired_routes:
+        raise ServerRoutesError(f"No available routes to approve for {node.id} {node.hostname}.")
     command = [
         "headscale",
         "nodes",
@@ -331,39 +787,503 @@ def _approve_node(node: RouteNode, *, dry_run: bool) -> int:
         node.id,
         f"--routes={_format_routes(desired_routes)}",
     ]
-    print(f"Node: {node.id} {node.hostname}")
-    print("Pending routes:")
-    for route in node.pending:
-        print(f"- {route}")
-    print()
-    print("Routes to keep approved:")
-    for route in desired_routes:
-        print(f"- {route}")
-    print()
-    print(("Would run:" if dry_run else "Running:") + f" {_command_text(command)}")
-
+    if verbose:
+        if not node.pending:
+            print(f"No pending routes for {node.id} {node.hostname}.")
+        else:
+            print(f"Node: {node.id} {node.hostname}")
+            print("Pending routes:")
+            for route in node.pending:
+                print(f"- {route}")
+            print()
+            print("Routes to keep approved:")
+            for route in desired_routes:
+                print(f"- {route}")
+            print()
+            print(("Would run:" if dry_run else "Running:") + f" {_command_text(command)}")
+    if not node.pending:
+        return ApprovalResult(node_id=node.id, hostname=node.hostname, pending_routes=(), desired_routes=desired_routes)
     if dry_run:
-        return 0
-
+        return ApprovalResult(node_id=node.id, hostname=node.hostname, pending_routes=node.pending, desired_routes=desired_routes)
     proc = _run_headscale(command)
     if proc.returncode != 0:
-        return _error(_failure_message(_command_text(command), proc))
+        raise ServerRoutesError(_failure_message(_command_text(command), proc))
+    if verbose:
+        print(f"Approved {len(node.pending)} new route(s) for {node.id} {node.hostname}; keeping {len(desired_routes)} total route(s).")
+    return ApprovalResult(node_id=node.id, hostname=node.hostname, pending_routes=node.pending, desired_routes=desired_routes)
 
-    print(f"Approved {len(desired_routes)} total route(s) for {node.id} {node.hostname}.")
-    return 0
+
+def _normalize_tag_set(tags: Iterable[str]) -> set[str]:
+    return {str(tag).strip() for tag in tags if str(tag).strip()}
 
 
-def handle_list(args: argparse.Namespace) -> int:
+def _node_has_default_route(node: RouteNode) -> bool:
+    defaults = {"0.0.0.0/0", "::/0"}
+    return any(route in defaults for route in (*node.available, *node.approved, *node.serving))
+
+
+def _node_matches_include(node: RouteNode, config: RoutesConfig) -> bool:
+    include_nodes = {item.lower() for item in config.include_nodes}
+    include_tags = _normalize_tag_set(config.include_tags)
+    hostname_match = bool(include_nodes) and node.hostname.lower() in include_nodes
+    tag_match = bool(include_tags) and bool(_normalize_tag_set(node.tags) & include_tags)
+    if not include_nodes and not include_tags:
+        return True
+    return hostname_match or tag_match
+
+
+def _select_managed_nodes(nodes: Sequence[RouteNode], config: RoutesConfig, *, tags_available: bool) -> tuple[list[RouteNode], list[ExcludedNode]]:
+    if config.include_tags and not tags_available:
+        raise ServerRoutesError("Tag-based filtering is configured, but Headscale tag metadata is unavailable.")
+    eligible: list[RouteNode] = []
+    excluded: list[ExcludedNode] = []
+    exclude_tags = _normalize_tag_set(config.exclude_tags)
+    for node in nodes:
+        if not _node_matches_include(node, config):
+            excluded.append(ExcludedNode(node=node, reason="did not match include_nodes/include_tags"))
+            continue
+        node_tags = _normalize_tag_set(node.tags)
+        if exclude_tags and node_tags & exclude_tags:
+            excluded.append(ExcludedNode(node=node, reason=f"matched exclude_tags: {', '.join(sorted(node_tags & exclude_tags))}"))
+            continue
+        if _node_has_default_route(node):
+            excluded.append(ExcludedNode(node=node, reason="advertises default route (exit-node-like)"))
+            continue
+        eligible.append(node)
+    return eligible, excluded
+
+
+def _route_is_excluded(route: str, exclude_cidrs: Sequence[str]) -> bool:
+    route_net = ipaddress.ip_network(route, strict=False)
+    for raw_cidr in exclude_cidrs:
+        excluded_net = ipaddress.ip_network(raw_cidr, strict=False)
+        if route_net.version != excluded_net.version:
+            continue
+        if excluded_net.prefixlen == 0:
+            if route_net == excluded_net:
+                return True
+            continue
+        if route_net.subnet_of(excluded_net):
+            return True
+    return False
+
+
+def _collect_acl_routes(nodes: Sequence[RouteNode], config: AppConfig, excluded_nodes: Sequence[ExcludedNode]) -> tuple[list[str], list[str], list[RouteDecision]]:
+    discovered: list[str] = []
+    included: list[str] = []
+    excluded: list[RouteDecision] = []
+    seen_discovered: set[str] = set()
+    seen_included: set[str] = set()
+    seen_excluded: set[tuple[str, str]] = set()
+    selected_states = config.acl.include_states
+    for entry in excluded_nodes:
+        for route in entry.node.routes_for_states(selected_states):
+            if route not in seen_discovered:
+                seen_discovered.add(route)
+                discovered.append(route)
+            key = (route, entry.reason)
+            if key not in seen_excluded:
+                seen_excluded.add(key)
+                excluded.append(RouteDecision(route=route, reason=f"{entry.node.hostname}: {entry.reason}"))
+    for node in nodes:
+        for route in node.routes_for_states(selected_states):
+            if route not in seen_discovered:
+                seen_discovered.add(route)
+                discovered.append(route)
+            if _route_is_excluded(route, config.routes.exclude_cidrs):
+                key = (route, "matched exclude_cidrs")
+                if key not in seen_excluded:
+                    seen_excluded.add(key)
+                    excluded.append(RouteDecision(route=route, reason="matched exclude_cidrs"))
+                continue
+            if route not in seen_included:
+                seen_included.add(route)
+                included.append(route)
+    included_set = set(included)
+    excluded = [decision for decision in excluded if decision.route not in included_set]
+    return discovered, included, excluded
+
+
+def _strip_hujson_comments(text: str) -> str:
+    result: list[str] = []
+    index = 0
+    in_string = False
+    escape = False
+    while index < len(text):
+        char = text[index]
+        next_char = text[index + 1] if index + 1 < len(text) else ""
+        if in_string:
+            result.append(char)
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == "/" and next_char == "/":
+            index += 2
+            while index < len(text) and text[index] != "\n":
+                index += 1
+            continue
+        if char == "/" and next_char == "*":
+            index += 2
+            while index + 1 < len(text) and not (text[index] == "*" and text[index + 1] == "/"):
+                index += 1
+            index += 2
+            continue
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
+def _split_trailing_noise(text: str) -> tuple[str, str]:
+    last_significant = -1
+    index = 0
+    in_string = False
+    escape = False
+    while index < len(text):
+        char = text[index]
+        next_char = text[index + 1] if index + 1 < len(text) else ""
+        if in_string:
+            last_significant = index
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            last_significant = index
+            index += 1
+            continue
+        if char == "/" and next_char == "/":
+            index += 2
+            while index < len(text) and text[index] != "\n":
+                index += 1
+            continue
+        if char == "/" and next_char == "*":
+            index += 2
+            while index + 1 < len(text) and not (text[index] == "*" and text[index + 1] == "/"):
+                index += 1
+            index += 2
+            continue
+        if not char.isspace():
+            last_significant = index
+        index += 1
+    if last_significant < 0:
+        return "", text
+    return text[: last_significant + 1], text[last_significant + 1 :]
+
+
+def _find_matching_bracket(text: str, open_index: int, *, open_char: str, close_char: str) -> int:
+    depth = 0
+    index = open_index
+    in_string = False
+    escape = False
+    while index < len(text):
+        char = text[index]
+        next_char = text[index + 1] if index + 1 < len(text) else ""
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+            continue
+        if char == "/" and next_char == "/":
+            index += 2
+            while index < len(text) and text[index] != "\n":
+                index += 1
+            continue
+        if char == "/" and next_char == "*":
+            index += 2
+            while index + 1 < len(text) and not (text[index] == "*" and text[index + 1] == "/"):
+                index += 1
+            index += 2
+            continue
+        if char == open_char:
+            depth += 1
+        elif char == close_char:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    raise ServerRoutesError(f"Unable to find matching {close_char} in policy.hujson")
+
+
+def _find_acls_array_bounds(policy_text: str) -> tuple[int, int, str]:
+    match = re.search(r'(?m)^(?P<indent>[ \t]*)"acls"\s*:\s*\[', policy_text)
+    if not match:
+        raise ServerRoutesError('Unable to find "acls" array in policy.hujson')
+    open_index = match.end() - 1
+    if open_index < 0:
+        raise ServerRoutesError('Unable to locate opening [ for "acls" array')
+    close_index = _find_matching_bracket(policy_text, open_index, open_char="[", close_char="]")
+    return open_index, close_index, match.group("indent")
+
+
+def _render_managed_acl_block(acl_config: ACLConfig, routes: Sequence[str], *, item_indent: str) -> str:
+    lines = [f"{item_indent}// {acl_config.marker_start}"]
+    if routes:
+        payload = {
+            "action": "accept",
+            "src": list(acl_config.src),
+            "dst": [f"{route}:*" for route in routes],
+        }
+        rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+        lines.extend(f"{item_indent}{line}" if line else "" for line in rendered.splitlines())
+    else:
+        lines.append(f"{item_indent}// no autogenerated ACL routes")
+    lines.append(f"{item_indent}// {acl_config.marker_end}")
+    return "\n".join(lines)
+
+
+def _replace_managed_acl_block(policy_text: str, acl_config: ACLConfig, routes: Sequence[str]) -> str:
+    open_index, close_index, acl_indent = _find_acls_array_bounds(policy_text)
+    inner = policy_text[open_index + 1 : close_index]
+    item_indent = acl_indent + "  "
+    managed_block = _render_managed_acl_block(acl_config, routes, item_indent=item_indent)
+    start_re = re.compile(rf"(?m)^[ \t]*//\s*{re.escape(acl_config.marker_start)}\s*$")
+    end_re = re.compile(rf"(?m)^[ \t]*//\s*{re.escape(acl_config.marker_end)}\s*$")
+    start_match = start_re.search(inner)
+    end_match = end_re.search(inner)
+    if bool(start_match) != bool(end_match):
+        raise ServerRoutesError("Managed ACL markers are incomplete; both start and end markers are required.")
+    if start_match and end_match:
+        if start_match.start() >= end_match.start():
+            raise ServerRoutesError("Managed ACL markers are out of order inside the acls array.")
+        new_inner = inner[: start_match.start()] + managed_block + inner[end_match.end() :]
+    else:
+        body, tail = _split_trailing_noise(inner)
+        stripped = _strip_hujson_comments(body).strip()
+        separator = "\n"
+        if stripped:
+            separator = "\n\n" if stripped.endswith(",") else ",\n\n"
+        new_inner = body + separator + managed_block + tail
+    return policy_text[: open_index + 1] + new_inner + policy_text[close_index:]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
     try:
-        nodes = _load_list_routes()
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            temp_path = Path(tmp.name)
+            tmp.write(text)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
+def _create_backup(policy_path: Path, backup_dir: Path) -> Path:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup_path = backup_dir / f"policy.hujson.{timestamp}.bak"
+    shutil.copy2(policy_path, backup_path)
+    return backup_path
+
+
+def _format_command_template(command_template: str, *, policy_path: Path, service_name: str) -> list[str]:
+    template = command_template.strip()
+    if not template:
+        return []
+    rendered = template.replace("{policy_path}", str(policy_path)).replace("{service_name}", service_name)
+    return shlex.split(rendered)
+
+
+def _validate_policy(config: HeadscaleConfig, tracker: WarningTracker) -> None:
+    command = _format_command_template(config.validation_command, policy_path=config.policy_path, service_name=config.service_name)
+    if not command:
+        tracker.warn("Policy validation command is disabled; skipping validation.")
+        return
+    proc = _run_command(command)
+    if proc.returncode != 0:
+        combined = f"{proc.stdout}\n{proc.stderr}".lower()
+        if any(token in combined for token in ("unknown command", "unknown shorthand flag", "help topic")):
+            tracker.warn("Policy validation command is unavailable in this Headscale version; skipping validation.")
+            return
+        raise ServerRoutesError(_failure_message(_command_text(command), proc))
+
+
+def _restart_headscale(config: HeadscaleConfig) -> None:
+    command = _format_command_template(config.restart_command, policy_path=config.policy_path, service_name=config.service_name)
+    if not command:
+        raise ServerRoutesError("Restart command is empty.")
+    proc = _run_command(command)
+    if proc.returncode != 0:
+        raise ServerRoutesError(_failure_message(_command_text(command), proc))
+
+
+def _check_service_active(service_name: str) -> None:
+    command = ["systemctl", "is-active", service_name]
+    proc = _run_command(command)
+    if proc.returncode != 0 or proc.stdout.strip() != "active":
+        raise ServerRoutesError(_failure_message(_command_text(command), proc))
+
+
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _require_root_for_apply(dry_run: bool) -> None:
+    if not dry_run and not _is_root():
+        raise ServerRoutesError("Root or sudo is required for apply.")
+
+
+def _simulate_post_approval(nodes: Sequence[RouteNode], approvals: Sequence[ApprovalResult]) -> list[RouteNode]:
+    approved_ids = {result.node_id for result in approvals if result.pending_routes}
+    result: list[RouteNode] = []
+    for node in nodes:
+        if node.id in approved_ids:
+            result.append(node.with_approved_available())
+        else:
+            result.append(node)
+    return result
+
+
+def _build_apply_plan(config: AppConfig, *, dry_run: bool, warnings: WarningTracker) -> ApplyPlan:
+    initial_nodes, tags_available = _load_route_nodes(warnings)
+    if not tags_available and config.routes.exclude_tags:
+        warnings.warn("Headscale tag metadata is unavailable; exclude_tags filtering is skipped and default-route detection is used instead.")
+    eligible_nodes, excluded_nodes = _select_managed_nodes(initial_nodes, config.routes, tags_available=tags_available)
+    approval_results: list[ApprovalResult] = []
+    for node in eligible_nodes:
+        if not node.pending:
+            continue
+        approval_results.append(_approve_node(node, dry_run=dry_run, verbose=False))
+    if dry_run:
+        post_approval_nodes = _simulate_post_approval(initial_nodes, approval_results)
+        tags_after = tags_available
+    else:
+        post_approval_nodes, tags_after = _load_route_nodes(warnings)
+    eligible_after, excluded_after = _select_managed_nodes(post_approval_nodes, config.routes, tags_available=tags_after)
+    discovered_routes, included_routes, excluded_routes = _collect_acl_routes(eligible_after, config, excluded_after)
+    policy_before = config.headscale.policy_path.read_text(encoding="utf-8")
+    policy_after = policy_before
+    if config.acl.enabled:
+        policy_after = _replace_managed_acl_block(policy_before, config.acl, included_routes)
+    return ApplyPlan(
+        eligible_nodes=tuple(eligible_after),
+        excluded_nodes=tuple(excluded_after),
+        approval_results=tuple(approval_results),
+        discovered_routes=tuple(discovered_routes),
+        included_routes=tuple(included_routes),
+        excluded_routes=tuple(excluded_routes),
+        policy_before=policy_before,
+        policy_after=policy_after,
+    )
+
+
+def _print_apply_plan(plan: ApplyPlan, config: AppConfig) -> None:
+    print("Eligible nodes:")
+    if plan.eligible_nodes:
+        for node in plan.eligible_nodes:
+            tag_text = f" tags={','.join(node.tags)}" if node.tags else ""
+            print(f"- {node.id} {node.hostname}{tag_text}")
+    else:
+        print("- (none)")
+    print()
+    print("Excluded nodes:")
+    if plan.excluded_nodes:
+        for entry in plan.excluded_nodes:
+            print(f"- {entry.node.id} {entry.node.hostname}: {entry.reason}")
+    else:
+        print("- (none)")
+    print()
+    print("Routes discovered:")
+    if plan.discovered_routes:
+        for route in plan.discovered_routes:
+            print(f"- {route}")
+    else:
+        print("- (none)")
+    print()
+    print("Routes to approve:")
+    pending_to_approve = [route for result in plan.approval_results for route in result.pending_routes]
+    if pending_to_approve:
+        for route in _dedupe_preserve_order(pending_to_approve):
+            print(f"- {route}")
+    else:
+        print("- (none)")
+    print()
+    print("Routes excluded from ACL:")
+    if plan.excluded_routes:
+        for entry in plan.excluded_routes:
+            print(f"- {entry.route} ({entry.reason})")
+    else:
+        print("- (none)")
+    print()
+    print("Routes included in ACL:")
+    if plan.included_routes:
+        for route in plan.included_routes:
+            print(f"- {route}")
+    else:
+        print("- (none)")
+    print()
+    print(f"ACL enabled: {'yes' if config.acl.enabled else 'no'}")
+
+
+def _print_policy_diff(before: str, after: str) -> None:
+    diff = list(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile="policy.hujson (current)",
+            tofile="policy.hujson (generated)",
+        )
+    )
+    print("Policy diff:")
+    if diff:
+        sys.stdout.writelines(diff)
+        if diff[-1] and not diff[-1].endswith("\n"):
+            print()
+    else:
+        print("(no changes)")
+
+
+def _print_summary(*, plan: ApplyPlan, policy_updated: bool, restarted: bool, rollback: bool, warnings: WarningTracker) -> None:
+    approved_count = sum(len(result.pending_routes) for result in plan.approval_results)
+    print()
+    print("server-routes apply completed:")
+    print(f"- routes discovered: {len(plan.discovered_routes)}")
+    print(f"- routes approved: {approved_count}")
+    print(f"- routes included in ACL: {len(plan.included_routes)}")
+    print(f"- routes excluded: {len(plan.excluded_routes)}")
+    print(f"- policy updated: {'yes' if policy_updated else 'no'}")
+    print(f"- headscale restarted: {'yes' if restarted else 'no'}")
+    print(f"- rollback: {'yes' if rollback else 'no'}")
+    print(f"- warnings: {len(warnings.messages)}")
+
+
+def handle_list(_args: argparse.Namespace) -> int:
+    warnings = WarningTracker()
+    try:
+        nodes, _ = _load_route_nodes(warnings)
     except ServerRoutesError as exc:
         return _error(str(exc))
-
     pending_nodes = [node for node in nodes if node.pending]
     if not pending_nodes:
         print("No pending routes.")
         return 0
-
     for index, node in enumerate(pending_nodes):
         if index:
             print()
@@ -372,36 +1292,92 @@ def handle_list(args: argparse.Namespace) -> int:
 
 
 def handle_approve(args: argparse.Namespace) -> int:
+    warnings = WarningTracker()
     try:
-        nodes = _load_list_routes()
+        nodes, _ = _load_route_nodes(warnings)
         node = _find_node(nodes, args.identifier)
+        _approve_node(node, dry_run=args.dry_run, verbose=True)
     except ServerRoutesError as exc:
         return _error(str(exc))
-    return _approve_node(node, dry_run=args.dry_run)
+    return 0
 
 
 def handle_approve_all(args: argparse.Namespace) -> int:
+    warnings = WarningTracker()
     try:
-        nodes = _load_list_routes()
+        nodes, _ = _load_route_nodes(warnings)
     except ServerRoutesError as exc:
         return _error(str(exc))
-
     pending_nodes = [node for node in nodes if node.pending]
     if not pending_nodes:
         print("No pending routes.")
         return 0
-
     if not args.dry_run and not args.yes:
         return _error("approve-all requires --yes (or use --dry-run first).")
-
     had_error = False
     for index, node in enumerate(pending_nodes):
         if index:
             print()
-        result = _approve_node(node, dry_run=args.dry_run)
-        if result != 0:
+        try:
+            _approve_node(node, dry_run=args.dry_run, verbose=True)
+        except ServerRoutesError as exc:
             had_error = True
+            _error(str(exc))
     return 1 if had_error else 0
+
+
+def handle_apply(args: argparse.Namespace) -> int:
+    warnings = WarningTracker()
+    try:
+        _require_root_for_apply(args.dry_run)
+        config = load_config(args.config, warnings)
+        if not config.headscale.policy_path.exists():
+            raise ServerRoutesError(f"Policy file not found: {config.headscale.policy_path}")
+        plan = _build_apply_plan(config, dry_run=args.dry_run, warnings=warnings)
+    except ServerRoutesError as exc:
+        return _error(str(exc))
+
+    _print_apply_plan(plan, config)
+    print()
+    print(f"ACL candidate CIDRs: {len(plan.included_routes)}")
+    _print_policy_diff(plan.policy_before, plan.policy_after)
+    print()
+    planned_restart = config.acl.enabled and plan.policy_before != plan.policy_after
+    print(f"Headscale restart {'would happen' if args.dry_run else 'will happen'}: {'yes' if planned_restart else 'no'}")
+
+    if args.dry_run:
+        print("Dry-run only: no changes were applied.")
+        _print_summary(plan=plan, policy_updated=False, restarted=False, rollback=False, warnings=warnings)
+        return 0
+
+    policy_updated = False
+    restarted = False
+    rollback = False
+    backup_path: Path | None = None
+    try:
+        if config.acl.enabled and plan.policy_before != plan.policy_after:
+            backup_path = _create_backup(config.headscale.policy_path, config.acl.backup_dir)
+            _atomic_write_text(config.headscale.policy_path, plan.policy_after)
+            policy_updated = True
+            _validate_policy(config.headscale, warnings)
+            _restart_headscale(config.headscale)
+            restarted = True
+            _check_service_active(config.headscale.service_name)
+    except ServerRoutesError as exc:
+        if backup_path is not None:
+            rollback = True
+            shutil.copy2(backup_path, config.headscale.policy_path)
+            try:
+                _restart_headscale(config.headscale)
+                _check_service_active(config.headscale.service_name)
+            except ServerRoutesError as rollback_exc:
+                _print_summary(plan=plan, policy_updated=policy_updated, restarted=restarted, rollback=rollback, warnings=warnings)
+                return _error(f"{exc}\nRollback failed: {rollback_exc}")
+        _print_summary(plan=plan, policy_updated=policy_updated, restarted=restarted, rollback=rollback, warnings=warnings)
+        return _error(str(exc))
+
+    _print_summary(plan=plan, policy_updated=policy_updated, restarted=restarted, rollback=rollback, warnings=warnings)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -409,12 +1385,17 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--dry-run",
         action="store_true",
-        help="show the headscale command without executing it",
+        help="show what would happen without changing Headscale or policy files",
     )
-
+    common.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help=f"config file path (default: {DEFAULT_CONFIG_PATH})",
+    )
     parser = argparse.ArgumentParser(
         prog="server-routes",
-        description="Approve pending Headscale routes proposed by nodes.",
+        description="Approve pending Headscale routes and synchronize ACL policy destinations.",
         parents=[common],
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -441,6 +1422,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="confirm bulk approval for all nodes with pending routes",
     )
     approve_all_parser.set_defaults(func=handle_approve_all)
+
+    apply_parser = subparsers.add_parser(
+        "apply",
+        parents=[common],
+        help="approve routes for managed nodes and synchronize policy.hujson ACL destinations",
+    )
+    apply_parser.set_defaults(func=handle_apply)
     return parser
 
 
