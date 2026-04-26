@@ -20,6 +20,9 @@ sudo mkdir -p /etc/server-routes
 
 - `/etc/white-route/routes.txt`
 - `/etc/white-route/domains.txt`
+- `/etc/white-route/domain-routes.json` — внутреннее состояние для автоочистки устаревших domain-derived routes
+- `/etc/white-route/excluded-domains.txt` — список доменов/сервисов, чьи IP запрещены к анонсу
+- `/etc/white-route/excluded-ips.json` — резолв excluded-доменов (IPv4/IPv6), обновляется при `refresh`, `exclude-add` и `exclude-remove`
 - `/var/log/white-route.log`
 
 ## Примеры использования
@@ -30,6 +33,9 @@ sudo white-route add ozon.ru
 sudo white-route add ozon.ru, yandex.ru
 sudo white-route add-cidr 185.73.192.0/22
 sudo white-route add-cidr 2001:db8::/32
+sudo white-route exclude-add internal.example.com, api.example.com
+sudo white-route exclude-list
+sudo white-route exclude-remove api.example.com
 sudo white-route refresh
 sudo white-route list
 sudo white-route apply
@@ -108,7 +114,7 @@ sudo server-routes --dry-run apply
 - `list` — читает `headscale nodes list-routes`, парсит таблицу и показывает только pending routes (`available - approved`)
 - `approve <identifier>` — ищет ноду по ID или hostname и вызывает `headscale nodes approve-routes`
 - `approve-all --yes` — отдельно approves все ноды с pending routes по их numeric ID
-- `apply` — подтверждает pending routes на нужных route-нодах, собирает CIDR из Headscale, обновляет autogen ACL block в `policy.hujson`, делает backup, валидирует policy, перезапускает Headscale и откатывает `policy.hujson` при ошибке
+- `apply` — синхронизирует approved routes с текущим `available` набором на нужных route-нодах (включая удаление stale approved routes), собирает CIDR из Headscale, обновляет autogen ACL block в `policy.hujson`, делает backup, валидирует policy, перезапускает Headscale и откатывает `policy.hujson` при ошибке
 - `--dry-run` — показывает, какие routes будут подтверждены/отфильтрованы, diff для `policy.hujson` и будет ли restart Headscale
 
 ### Как работает ACL sync
@@ -134,7 +140,7 @@ sudo server-routes --dry-run apply
 
 ## Dry-run
 
-Поддерживается для команд `add`, `refresh`, `apply`, `remove`, `add-cidr`:
+Поддерживается для команд `add`, `refresh`, `apply`, `remove`, `add-cidr`, `exclude-add`, `exclude-remove`:
 
 ```bash
 sudo white-route add --dry-run ozon.ru
@@ -145,12 +151,15 @@ sudo white-route apply --dry-run
 ## Что делает CLI
 
 - `add` — добавляет домены/URL, резолвит IPv4 и IPv6, обновляет `domains.txt` и `routes.txt`, затем вызывает `tailscale set --advertise-routes=...`
-- `refresh` — заново резолвит все домены из `domains.txt`, добавляет только новые маршруты и заново применяет advertise-routes
-- `list` — показывает сохранённые домены и маршруты
+- `refresh` — заново резолвит все обычные домены из `domains.txt` и все excluded-домены из `excluded-domains.txt`, пересобирает итоговый набор и автоматически удаляет stale domain-derived маршруты
+- `list` — показывает сохранённые домены, excluded-домены и итоговые маршруты
 - `apply` — перечитывает `routes.txt` и повторно применяет advertise-routes
 - `remove <domain>` — удаляет домен только из `domains.txt`, существующие IPv4/IPv6 маршруты не трогает
 - `remove <cidr>` — удаляет CIDR из `routes.txt` и заново применяет advertise-routes
-- `add-cidr` — вручную добавляет CIDR в `routes.txt` и применяет advertise-routes
+- `add-cidr` — вручную добавляет CIDR в `routes.txt` и применяет advertise-routes (CIDR, пересекающиеся с excluded IP, пропускаются с warning)
+- `exclude-add <url_or_domain>` — добавляет excluded-домены (поддерживает comma-separated), резолвит их IP и немедленно убирает конфликтующие маршруты из итогового advertised набора
+- `exclude-list` — показывает excluded-домены и их текущие резолвленные IP
+- `exclude-remove <domain>` — удаляет excluded-домены и пересобирает итоговый advertised набор
 - `status` — показывает маршруты из `routes.txt` и пытается прочитать текущие advertised routes через `tailscale debug prefs`
 
 ## Примечания
@@ -159,5 +168,9 @@ sudo white-route apply --dry-run
 - Скрипт **не** управляет ACL в Headscale.
 - Скрипт **не** меняет exit-node.
 - В коде есть `KNOWN_NETWORKS`: если IP попадает в одну из этих подсетей, в advertise-routes добавляется вся известная подсеть, а не `/32` или `/128`.
+- Для обычных доменов действует exclusion-логика: если KNOWN_NETWORK subnet содержит excluded IP, скрипт не рекламирует всю подсеть и делает fallback на host-route (`/32` или `/128`) для разрешённого IP.
 - По умолчанию `KNOWN_NETWORKS` пустой; туда можно добавлять как IPv4, так и IPv6 подсети.
 - IPv6 поддерживается end-to-end: AAAA-записи, CIDR в `routes.txt`, `add-cidr`, `remove` и `status`.
+- `refresh` удаляет только устаревшие маршруты, полученные из доменов. Ручные CIDR, добавленные через `add-cidr`, сохраняются, если не пересекаются с excluded IP.
+- Если вы обновляете старую установку без `domain-routes.json`, первый `refresh` сохранит текущие маршруты и начнёт автоочистку stale domain-derived routes со следующих запусков.
+- Excluded IP никогда не должны попадать в финальный advertised набор; при неполном exclusion-state скрипт предупреждает и дорезолвит недостающие excluded-домены.

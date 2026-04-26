@@ -15,13 +15,16 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 from urllib.parse import urlsplit
 
 
 STATE_DIR = Path("/etc/white-route")
 ROUTES_FILE = STATE_DIR / "routes.txt"
 DOMAINS_FILE = STATE_DIR / "domains.txt"
+DOMAIN_ROUTES_FILE = STATE_DIR / "domain-routes.json"
+EXCLUDED_DOMAINS_FILE = STATE_DIR / "excluded-domains.txt"
+EXCLUDED_IPS_FILE = STATE_DIR / "excluded-ips.json"
 LOG_FILE = Path("/var/log/white-route.log")
 
 # Adjust these networks for your environment.
@@ -48,6 +51,13 @@ class ResolutionResult:
 class ApplyResult:
     display_command: str
     route_count: int
+
+
+@dataclass(frozen=True)
+class ExcludedResolutionResult:
+    hostname: str
+    ipv4s: tuple[str, ...]
+    ipv6s: tuple[str, ...]
 
 
 def is_root() -> bool:
@@ -156,6 +166,34 @@ def atomic_write_lines(path: Path, lines: Sequence[str]) -> None:
                 pass
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            delete=False,
+            newline="\n",
+        ) as tmp:
+            temp_path = Path(tmp.name)
+            try:
+                os.fchmod(tmp.fileno(), 0o644)
+            except OSError:
+                pass
+            tmp.write(text)
+        if temp_path is None:
+            raise WhiteRouteError(f"Failed to create temporary file for {path}")
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
 def ensure_state_files() -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -163,13 +201,25 @@ def ensure_state_files() -> None:
     except OSError:
         pass
 
-    for path in (ROUTES_FILE, DOMAINS_FILE):
+    for path in (ROUTES_FILE, DOMAINS_FILE, EXCLUDED_DOMAINS_FILE):
         if not path.exists():
             atomic_write_lines(path, [])
         try:
             os.chmod(path, 0o644)
         except OSError:
             pass
+    if not DOMAIN_ROUTES_FILE.exists():
+        atomic_write_text(DOMAIN_ROUTES_FILE, '{\n  "version": 1,\n  "domains": {}\n}\n')
+    try:
+        os.chmod(DOMAIN_ROUTES_FILE, 0o644)
+    except OSError:
+        pass
+    if not EXCLUDED_IPS_FILE.exists():
+        atomic_write_text(EXCLUDED_IPS_FILE, '{\n  "version": 1,\n  "domains": {}\n}\n')
+    try:
+        os.chmod(EXCLUDED_IPS_FILE, 0o644)
+    except OSError:
+        pass
 
 
 def read_lines(path: Path) -> list[str]:
@@ -211,16 +261,52 @@ def canonical_cidr(raw_value: str) -> str:
     return str(network)
 
 
-def select_route(ip_value: str) -> str:
+def host_route(ip_value: str) -> str:
     ip_address = ipaddress.ip_address(ip_value)
-    for network in KNOWN_NETWORK_OBJECTS:
-        if network.version == ip_address.version and ip_address in network:
-            return str(network)
     prefix_length = 32 if ip_address.version == 4 else 128
     return f"{ip_address}/{prefix_length}"
 
 
-def resolve_domain(raw_value: str) -> ResolutionResult:
+def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    return ipaddress.ip_address(value)
+
+
+def route_contains_any_excluded_ip(
+    route: str,
+    excluded_ip_objects: Sequence[ipaddress.IPv4Address | ipaddress.IPv6Address],
+) -> bool:
+    network = ipaddress.ip_network(route, strict=False)
+    for excluded_ip in excluded_ip_objects:
+        if excluded_ip.version == network.version and excluded_ip in network:
+            return True
+    return False
+
+
+def select_route(ip_value: str, excluded_ips: set[str]) -> tuple[str | None, tuple[str, ...]]:
+    ip_address = ipaddress.ip_address(ip_value)
+    excluded_ip_objects: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for value in excluded_ips:
+        try:
+            parsed = parse_ip(value)
+        except ValueError:
+            continue
+        if parsed.version == ip_address.version:
+            excluded_ip_objects.append(parsed)
+
+    if any(excluded_ip == ip_address for excluded_ip in excluded_ip_objects):
+        return None, (f"Warning: blocked excluded IP {ip_address}",)
+
+    for network in KNOWN_NETWORK_OBJECTS:
+        if network.version == ip_address.version and ip_address in network:
+            if route_contains_any_excluded_ip(str(network), excluded_ip_objects):
+                return host_route(ip_value), (
+                    f"Warning: {ip_value} fell back to host route {host_route(ip_value)}; known subnet {network} contains excluded IPs",
+                )
+            return str(network), ()
+    return host_route(ip_value), ()
+
+
+def resolve_hostname_ips(raw_value: str) -> ExcludedResolutionResult:
     hostname = normalize_hostname(raw_value)
     try:
         address_info = socket.getaddrinfo(
@@ -246,14 +332,31 @@ def resolve_domain(raw_value: str) -> ResolutionResult:
     if not ipv4s and not ipv6s:
         raise WhiteRouteError(f"No IP address found for {hostname}")
 
-    warnings: list[str] = []
-    routes = dedupe_preserve_order(select_route(ip_address) for ip_address in (*ipv4s, *ipv6s))
-    return ResolutionResult(
+    return ExcludedResolutionResult(
         hostname=hostname,
         ipv4s=tuple(ipv4s),
         ipv6s=tuple(ipv6s),
-        routes=tuple(routes),
-        warnings=tuple(warnings),
+    )
+
+
+def resolve_domain(raw_value: str, excluded_ips: set[str] | None = None) -> ResolutionResult:
+    resolved = resolve_hostname_ips(raw_value)
+    hostname = resolved.hostname
+    warnings: list[str] = []
+    routes: list[str] = []
+    excluded_ips = excluded_ips or set()
+    for ip_value in (*resolved.ipv4s, *resolved.ipv6s):
+        route, route_warnings = select_route(ip_value, excluded_ips)
+        warnings.extend(route_warnings)
+        if route is not None:
+            routes.append(route)
+
+    return ResolutionResult(
+        hostname=hostname,
+        ipv4s=resolved.ipv4s,
+        ipv6s=resolved.ipv6s,
+        routes=tuple(dedupe_preserve_order(routes)),
+        warnings=tuple(dedupe_preserve_order(warnings)),
     )
 
 
@@ -272,6 +375,246 @@ def read_routes() -> list[str]:
         except WhiteRouteError as exc:
             print_warning(f"Warning: skipping invalid route in {ROUTES_FILE}: {exc}")
     return dedupe_preserve_order(routes)
+
+
+def _normalize_domain_route_state(raw_state: Any) -> dict[str, list[str]]:
+    if not isinstance(raw_state, dict):
+        raise WhiteRouteError("Invalid domain route state format")
+    domains_value = raw_state.get("domains", {})
+    if not isinstance(domains_value, dict):
+        raise WhiteRouteError("Invalid domain route state domains mapping")
+    normalized: dict[str, list[str]] = {}
+    for raw_hostname, raw_routes in domains_value.items():
+        hostname = normalize_hostname(str(raw_hostname))
+        if not isinstance(raw_routes, list):
+            raise WhiteRouteError(f"Invalid route list for {hostname} in domain route state")
+        routes: list[str] = []
+        for raw_route in raw_routes:
+            routes.append(canonical_cidr(str(raw_route)))
+        normalized[hostname] = dedupe_preserve_order(routes)
+    return normalized
+
+
+def read_domain_route_state() -> dict[str, list[str]]:
+    if not DOMAIN_ROUTES_FILE.exists():
+        return {}
+    try:
+        payload = json.loads(DOMAIN_ROUTES_FILE.read_text(encoding="utf-8"))
+        return _normalize_domain_route_state(payload)
+    except (OSError, json.JSONDecodeError, WhiteRouteError) as exc:
+        print_warning(f"Warning: unable to read {DOMAIN_ROUTES_FILE}; treating as empty state: {exc}")
+        return {}
+
+
+def write_domain_route_state(state: dict[str, list[str]], dry_run: bool) -> None:
+    if dry_run:
+        return
+    normalized = {hostname: dedupe_preserve_order(routes) for hostname, routes in sorted(state.items())}
+    payload = {
+        "version": 1,
+        "domains": normalized,
+    }
+    atomic_write_text(DOMAIN_ROUTES_FILE, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _normalize_excluded_ip_state(raw_state: Any) -> dict[str, dict[str, list[str]]]:
+    if not isinstance(raw_state, dict):
+        raise WhiteRouteError("Invalid excluded IP state format")
+    domains_value = raw_state.get("domains", {})
+    if not isinstance(domains_value, dict):
+        raise WhiteRouteError("Invalid excluded IP state domains mapping")
+
+    normalized: dict[str, dict[str, list[str]]] = {}
+    for raw_hostname, raw_ips in domains_value.items():
+        hostname = normalize_hostname(str(raw_hostname))
+        if not isinstance(raw_ips, dict):
+            raise WhiteRouteError(f"Invalid excluded IP mapping for {hostname}")
+        ipv4_values = raw_ips.get("ipv4", [])
+        ipv6_values = raw_ips.get("ipv6", [])
+        if not isinstance(ipv4_values, list) or not isinstance(ipv6_values, list):
+            raise WhiteRouteError(f"Invalid excluded IP lists for {hostname}")
+
+        ipv4s: list[str] = []
+        for value in ipv4_values:
+            ip_value = str(parse_ip(str(value)))
+            if ipaddress.ip_address(ip_value).version != 4:
+                raise WhiteRouteError(f"Invalid IPv4 entry in excluded IP state for {hostname}: {value}")
+            ipv4s.append(ip_value)
+
+        ipv6s: list[str] = []
+        for value in ipv6_values:
+            ip_value = str(parse_ip(str(value)))
+            if ipaddress.ip_address(ip_value).version != 6:
+                raise WhiteRouteError(f"Invalid IPv6 entry in excluded IP state for {hostname}: {value}")
+            ipv6s.append(ip_value)
+
+        normalized[hostname] = {
+            "ipv4": dedupe_preserve_order(ipv4s),
+            "ipv6": dedupe_preserve_order(ipv6s),
+        }
+    return normalized
+
+
+def read_excluded_ip_state() -> dict[str, dict[str, list[str]]]:
+    if not EXCLUDED_IPS_FILE.exists():
+        return {}
+    try:
+        payload = json.loads(EXCLUDED_IPS_FILE.read_text(encoding="utf-8"))
+        return _normalize_excluded_ip_state(payload)
+    except (OSError, json.JSONDecodeError, WhiteRouteError) as exc:
+        print_warning(f"Warning: unable to read {EXCLUDED_IPS_FILE}; treating as empty state: {exc}")
+        return {}
+
+
+def write_excluded_ip_state(state: dict[str, dict[str, list[str]]], dry_run: bool) -> None:
+    if dry_run:
+        return
+    normalized = {
+        hostname: {
+            "ipv4": dedupe_preserve_order(value.get("ipv4", [])),
+            "ipv6": dedupe_preserve_order(value.get("ipv6", [])),
+        }
+        for hostname, value in sorted(state.items())
+    }
+    payload = {
+        "version": 1,
+        "domains": normalized,
+    }
+    atomic_write_text(EXCLUDED_IPS_FILE, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def excluded_ips_from_state(state: dict[str, dict[str, list[str]]]) -> set[str]:
+    values: set[str] = set()
+    for entry in state.values():
+        for ip_value in entry.get("ipv4", []):
+            values.add(ip_value)
+        for ip_value in entry.get("ipv6", []):
+            values.add(ip_value)
+    return values
+
+
+def resolve_excluded_domains(
+    domains: Sequence[str],
+    previous_state: dict[str, dict[str, list[str]]] | None = None,
+) -> tuple[dict[str, dict[str, list[str]]], list[ExcludedResolutionResult], bool]:
+    next_state: dict[str, dict[str, list[str]]] = {}
+    previous_state = previous_state or {}
+    previous_state_filtered = {
+        hostname: {
+            "ipv4": list(value.get("ipv4", [])),
+            "ipv6": list(value.get("ipv6", [])),
+        }
+        for hostname, value in previous_state.items()
+        if hostname in domains
+    }
+    next_state.update(previous_state_filtered)
+    reports: list[ExcludedResolutionResult] = []
+    had_error = False
+    for domain in domains:
+        try:
+            resolution = resolve_hostname_ips(domain)
+        except WhiteRouteError as exc:
+            had_error = True
+            print(f"Error: {exc}", file=sys.stderr)
+            log_error(str(exc))
+            continue
+        reports.append(resolution)
+        next_state[resolution.hostname] = {
+            "ipv4": list(resolution.ipv4s),
+            "ipv6": list(resolution.ipv6s),
+        }
+    return next_state, reports, had_error
+
+
+def route_overlaps_excluded_ips(route: str, excluded_ips: set[str]) -> bool:
+    if not excluded_ips:
+        return False
+    network = ipaddress.ip_network(route, strict=False)
+    for value in excluded_ips:
+        try:
+            excluded_ip = parse_ip(value)
+        except ValueError:
+            continue
+        if excluded_ip.version == network.version and excluded_ip in network:
+            return True
+    return False
+
+
+def split_manual_and_domain_routes(current_routes: Sequence[str], previous_domain_state: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    previous_managed = {
+        route
+        for routes in previous_domain_state.values()
+        for route in routes
+    }
+    manual_routes = [route for route in current_routes if route not in previous_managed]
+    domain_routes = dedupe_preserve_order(
+        route
+        for hostname in sorted(previous_domain_state)
+        for route in previous_domain_state[hostname]
+    )
+    return manual_routes, domain_routes
+
+
+def merge_manual_and_domain_routes(
+    manual_routes: Sequence[str],
+    domain_state: dict[str, list[str]],
+    excluded_ips: set[str],
+) -> tuple[list[str], list[str]]:
+    blocked_routes: list[str] = []
+    allowed_manual: list[str] = []
+    for route in manual_routes:
+        if route_overlaps_excluded_ips(route, excluded_ips):
+            blocked_routes.append(route)
+            continue
+        allowed_manual.append(route)
+
+    domain_routes = dedupe_preserve_order(
+        route
+        for hostname in sorted(domain_state)
+        for route in domain_state[hostname]
+    )
+    allowed_domain: list[str] = []
+    for route in domain_routes:
+        if route_overlaps_excluded_ips(route, excluded_ips):
+            blocked_routes.append(route)
+            continue
+        allowed_domain.append(route)
+
+    return dedupe_preserve_order([*allowed_manual, *allowed_domain]), dedupe_preserve_order(blocked_routes)
+
+
+def ensure_excluded_state_coverage(
+    excluded_domains: Sequence[str],
+    excluded_state: dict[str, dict[str, list[str]]],
+    dry_run: bool,
+) -> tuple[dict[str, dict[str, list[str]]], bool]:
+    missing_domains = [domain for domain in excluded_domains if domain not in excluded_state]
+    if not missing_domains:
+        return excluded_state, False
+
+    print_warning(
+        "Warning: excluded IP state is incomplete; resolving missing excluded domains now. "
+        "Run refresh to fully re-resolve all exclusions."
+    )
+    missing_state, _reports, had_error = resolve_excluded_domains(missing_domains)
+    next_state = {hostname: {"ipv4": list(value.get("ipv4", [])), "ipv6": list(value.get("ipv6", []))} for hostname, value in excluded_state.items()}
+    for hostname, value in missing_state.items():
+        next_state[hostname] = {
+            "ipv4": list(value.get("ipv4", [])),
+            "ipv6": list(value.get("ipv6", [])),
+        }
+    if not had_error:
+        write_excluded_ip_state(next_state, dry_run)
+    return next_state, had_error
+
+
+def state_file_bootstrap_warning(previous_state: dict[str, list[str]], current_routes: Sequence[str], domains: Sequence[str]) -> str | None:
+    if previous_state or not current_routes or not domains:
+        return None
+    return (
+        "Warning: no existing domain route state was found; current routes will be preserved on this run. "
+        "Future refreshes will automatically remove stale domain-derived routes."
+    )
 
 
 def format_routes_argument(routes: Sequence[str]) -> str:
@@ -334,15 +677,26 @@ def handle_add(args: argparse.Namespace) -> int:
 
     current_domains = read_lines(DOMAINS_FILE)
     current_routes = read_routes()
+    current_state = read_domain_route_state()
+    excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
+    excluded_state = read_excluded_ip_state()
+    excluded_state, excluded_state_had_error = ensure_excluded_state_coverage(excluded_domains, excluded_state, args.dry_run)
+    if excluded_state_had_error:
+        return print_error("Unable to fully resolve excluded domains; refusing to add routes with incomplete exclusion state.")
+    excluded_ips = excluded_ips_from_state(excluded_state)
     next_domains = list(current_domains)
-    next_routes = list(current_routes)
+    next_state = {hostname: list(routes) for hostname, routes in current_state.items()}
 
     had_error = False
     reports: list[tuple[ResolutionResult, list[str], bool]] = []
 
+    bootstrap_warning = state_file_bootstrap_warning(current_state, current_routes, current_domains)
+    if bootstrap_warning is not None:
+        print_warning(bootstrap_warning)
+
     for value in values:
         try:
-            resolution = resolve_domain(value)
+            resolution = resolve_domain(value, excluded_ips)
         except WhiteRouteError as exc:
             had_error = True
             print(f"Error: {exc}", file=sys.stderr)
@@ -357,13 +711,17 @@ def handle_add(args: argparse.Namespace) -> int:
             next_domains.append(resolution.hostname)
             domain_added = True
 
+        next_state[resolution.hostname] = list(resolution.routes)
         added_routes: list[str] = []
+        previous_routes_for_domain = current_state.get(resolution.hostname, [])
         for route in resolution.routes:
-            if route not in next_routes:
-                next_routes.append(route)
+            if route not in previous_routes_for_domain:
                 added_routes.append(route)
 
         reports.append((resolution, added_routes, domain_added))
+
+    manual_routes, _ = split_manual_and_domain_routes(current_routes, current_state)
+    next_routes, blocked_routes = merge_manual_and_domain_routes(manual_routes, next_state, excluded_ips)
 
     apply_result: ApplyResult | None = None
     if reports:
@@ -375,6 +733,7 @@ def handle_add(args: argparse.Namespace) -> int:
     if reports and not args.dry_run:
         write_state_if_needed(DOMAINS_FILE, next_domains, current_domains, args.dry_run)
         write_state_if_needed(ROUTES_FILE, next_routes, current_routes, args.dry_run)
+        write_domain_route_state(next_state, args.dry_run)
 
     for index, (resolution, added_routes, domain_added) in enumerate(reports):
         if index:
@@ -393,6 +752,11 @@ def handle_add(args: argparse.Namespace) -> int:
         print("Added routes:")
         bullet_lines(added_routes)
 
+    if blocked_routes:
+        print()
+        print("Blocked routes due to excluded IP overlap:")
+        bullet_lines(blocked_routes)
+
     if reports:
         print()
         print(f"Total routes: {len(next_routes)}")
@@ -400,7 +764,7 @@ def handle_add(args: argparse.Namespace) -> int:
         show_apply_summary("Would apply:" if args.dry_run else "Applied:", apply_result)
 
     log_info(f"add processed {len(values)} value(s)")
-    return 1 if had_error else 0
+    return 1 if had_error or excluded_state_had_error else 0
 
 
 def handle_refresh(args: argparse.Namespace) -> int:
@@ -409,14 +773,25 @@ def handle_refresh(args: argparse.Namespace) -> int:
         ensure_state_files()
 
     domains = read_lines(DOMAINS_FILE)
+    excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
     current_routes = read_routes()
-    next_routes = list(current_routes)
+    current_state = read_domain_route_state()
+    current_excluded_state = read_excluded_ip_state()
+
+    next_excluded_state, excluded_reports, excluded_had_error = resolve_excluded_domains(excluded_domains, current_excluded_state)
+    excluded_ips = excluded_ips_from_state(next_excluded_state)
+
+    next_state: dict[str, list[str]] = {}
     had_error = False
-    reports: list[tuple[str, list[str], list[str]]] = []
+    reports: list[tuple[str, list[str], list[str], list[str]]] = []
+
+    bootstrap_warning = state_file_bootstrap_warning(current_state, current_routes, domains)
+    if bootstrap_warning is not None:
+        print_warning(bootstrap_warning)
 
     for domain in domains:
         try:
-            resolution = resolve_domain(domain)
+            resolution = resolve_domain(domain, excluded_ips)
         except WhiteRouteError as exc:
             had_error = True
             print(f"Error: {exc}", file=sys.stderr)
@@ -426,15 +801,24 @@ def handle_refresh(args: argparse.Namespace) -> int:
         for message in resolution.warnings:
             print_warning(message)
 
+        next_state[resolution.hostname] = list(resolution.routes)
         added: list[str] = []
+        removed: list[str] = []
         unchanged: list[str] = []
+        previous_routes = current_state.get(resolution.hostname, [])
         for route in resolution.routes:
-            if route in next_routes:
+            if route in previous_routes:
                 unchanged.append(route)
             else:
-                next_routes.append(route)
                 added.append(route)
-        reports.append((resolution.hostname, added, unchanged))
+        for route in previous_routes:
+            if route not in resolution.routes:
+                removed.append(route)
+        reports.append((resolution.hostname, added, removed, unchanged))
+
+    manual_routes, _ = split_manual_and_domain_routes(current_routes, current_state)
+    next_routes, blocked_routes = merge_manual_and_domain_routes(manual_routes, next_state, excluded_ips)
+    pruned_routes = [route for route in current_routes if route not in next_routes]
 
     try:
         apply_result = execute_tailscale_set(next_routes, args.dry_run)
@@ -443,15 +827,23 @@ def handle_refresh(args: argparse.Namespace) -> int:
 
     if not args.dry_run:
         write_state_if_needed(ROUTES_FILE, next_routes, current_routes, args.dry_run)
+        write_domain_route_state(next_state, args.dry_run)
+        write_excluded_ip_state(next_excluded_state, args.dry_run)
 
     print("Refresh diff:")
     if not reports:
         print("- (no domains)")
-    for hostname, added, unchanged in reports:
+    for hostname, added, removed, unchanged in reports:
         print(f"- {hostname}")
         print("  added:")
         if added:
             for route in added:
+                print(f"  - {route}")
+        else:
+            print("  - (none)")
+        print("  removed:")
+        if removed:
+            for route in removed:
                 print(f"  - {route}")
         else:
             print("  - (none)")
@@ -463,19 +855,55 @@ def handle_refresh(args: argparse.Namespace) -> int:
             print("  - (none)")
 
     print()
+    print("Excluded domains refresh:")
+    if not excluded_reports:
+        print("- (none)")
+    else:
+        for resolution in excluded_reports:
+            previous = current_excluded_state.get(resolution.hostname, {"ipv4": [], "ipv6": []})
+            previous_ips = dedupe_preserve_order([*previous.get("ipv4", []), *previous.get("ipv6", [])])
+            current_ips = dedupe_preserve_order([*resolution.ipv4s, *resolution.ipv6s])
+            added_ips = [ip_value for ip_value in current_ips if ip_value not in previous_ips]
+            removed_ips = [ip_value for ip_value in previous_ips if ip_value not in current_ips]
+            print(f"- {resolution.hostname}")
+            print("  added excluded IPs:")
+            if added_ips:
+                for ip_value in added_ips:
+                    print(f"  - {ip_value}")
+            else:
+                print("  - (none)")
+            print("  removed excluded IPs:")
+            if removed_ips:
+                for ip_value in removed_ips:
+                    print(f"  - {ip_value}")
+            else:
+                print("  - (none)")
+
+    print()
+    print("Pruned routes:")
+    bullet_lines(pruned_routes)
+    if blocked_routes:
+        print()
+        print("Blocked routes due to excluded IP overlap:")
+        bullet_lines(blocked_routes)
+    print()
     print(f"Total routes: {len(next_routes)}")
     print()
     show_apply_summary("Would apply:" if args.dry_run else "Applied:", apply_result)
     log_info(f"refresh processed {len(domains)} domain(s)")
-    return 1 if had_error else 0
+    return 1 if had_error or excluded_had_error else 0
 
 
 def handle_list(_args: argparse.Namespace) -> int:
     domains = read_lines(DOMAINS_FILE)
+    excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
     routes = read_routes()
 
     print("Domains:")
     bullet_lines(domains)
+    print()
+    print("Excluded domains:")
+    bullet_lines(excluded_domains)
     print()
     print("Routes:")
     bullet_lines(routes)
@@ -512,8 +940,10 @@ def handle_remove(args: argparse.Namespace) -> int:
 
     current_domains = read_lines(DOMAINS_FILE)
     current_routes = read_routes()
+    current_state = read_domain_route_state()
     next_domains = list(current_domains)
     next_routes = list(current_routes)
+    next_state = {hostname: list(routes) for hostname, routes in current_state.items()}
 
     removed_domains: list[str] = []
     removed_routes: list[str] = []
@@ -554,12 +984,13 @@ def handle_remove(args: argparse.Namespace) -> int:
     if not args.dry_run:
         write_state_if_needed(DOMAINS_FILE, next_domains, current_domains, args.dry_run)
         write_state_if_needed(ROUTES_FILE, next_routes, current_routes, args.dry_run)
+        write_domain_route_state(next_state, args.dry_run)
 
     if removed_domains:
         print("Removed domains:" if not args.dry_run else "Domains to remove:")
         bullet_lines(removed_domains)
         print()
-        print("Domain removed, routes were kept. Remove CIDR manually if needed.")
+        print("Domain removed. Existing routes were kept for now; the next refresh will remove stale domain-derived routes automatically.")
 
     if removed_routes:
         if removed_domains:
@@ -584,9 +1015,17 @@ def handle_add_cidr(args: argparse.Namespace) -> int:
     if not args.dry_run:
         ensure_state_files()
 
+    excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
+    excluded_state = read_excluded_ip_state()
+    excluded_state, excluded_state_had_error = ensure_excluded_state_coverage(excluded_domains, excluded_state, args.dry_run)
+    if excluded_state_had_error:
+        return print_error("Unable to fully resolve excluded domains; refusing to add CIDR with incomplete exclusion state.")
+    excluded_ips = excluded_ips_from_state(excluded_state)
+
     current_routes = read_routes()
     next_routes = list(current_routes)
     added_routes: list[str] = []
+    blocked_routes: list[str] = []
     had_error = False
     valid_count = 0
 
@@ -600,6 +1039,10 @@ def handle_add_cidr(args: argparse.Namespace) -> int:
             continue
 
         valid_count += 1
+        if route_overlaps_excluded_ips(cidr, excluded_ips):
+            blocked_routes.append(cidr)
+            print_warning(f"Warning: skipped CIDR {cidr}; it overlaps excluded IPs")
+            continue
         if cidr not in next_routes:
             next_routes.append(cidr)
             added_routes.append(cidr)
@@ -616,13 +1059,234 @@ def handle_add_cidr(args: argparse.Namespace) -> int:
 
     print("Added routes:")
     bullet_lines(added_routes)
+    if blocked_routes:
+        print()
+        print("Blocked CIDRs due to excluded IP overlap:")
+        bullet_lines(blocked_routes)
     print()
     print(f"Total routes: {len(next_routes)}")
     if apply_result is not None:
         print()
         show_apply_summary("Would apply:" if args.dry_run else "Applied:", apply_result)
     log_info(f"add-cidr processed {len(values)} value(s)")
-    return 1 if had_error else 0
+    return 1 if had_error or excluded_state_had_error else 0
+
+
+def _recompute_domains_with_exclusions(
+    domains: Sequence[str],
+    excluded_ips: set[str],
+    previous_domain_state: dict[str, list[str]],
+) -> tuple[dict[str, list[str]], list[tuple[str, list[str], list[str], list[str]]], bool]:
+    next_state: dict[str, list[str]] = {}
+    reports: list[tuple[str, list[str], list[str], list[str]]] = []
+    had_error = False
+    for domain in domains:
+        try:
+            resolution = resolve_domain(domain, excluded_ips)
+        except WhiteRouteError as exc:
+            had_error = True
+            print(f"Error: {exc}", file=sys.stderr)
+            log_error(str(exc))
+            continue
+        for message in resolution.warnings:
+            print_warning(message)
+        next_state[resolution.hostname] = list(resolution.routes)
+
+        previous_routes = previous_domain_state.get(resolution.hostname, [])
+        added = [route for route in resolution.routes if route not in previous_routes]
+        removed = [route for route in previous_routes if route not in resolution.routes]
+        unchanged = [route for route in resolution.routes if route in previous_routes]
+        reports.append((resolution.hostname, added, removed, unchanged))
+    return next_state, reports, had_error
+
+
+def handle_exclude_add(args: argparse.Namespace) -> int:
+    require_root_for_mutation("exclude-add", args.dry_run)
+    values = split_values(args.values)
+    if not values:
+        return print_error("No domains provided.")
+
+    if not args.dry_run:
+        ensure_state_files()
+
+    current_excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
+    current_excluded_state = read_excluded_ip_state()
+    current_routes = read_routes()
+    current_domains = read_lines(DOMAINS_FILE)
+    current_domain_state = read_domain_route_state()
+
+    next_excluded_domains = list(current_excluded_domains)
+    added_excluded_domains: list[str] = []
+    had_error = False
+    for value in values:
+        try:
+            hostname = normalize_hostname(value)
+        except WhiteRouteError as exc:
+            had_error = True
+            print(f"Error: {exc}", file=sys.stderr)
+            log_error(str(exc))
+            continue
+        if hostname not in next_excluded_domains:
+            next_excluded_domains.append(hostname)
+            added_excluded_domains.append(hostname)
+
+    next_excluded_state, excluded_reports, excluded_had_error = resolve_excluded_domains(next_excluded_domains, current_excluded_state)
+    excluded_ips = excluded_ips_from_state(next_excluded_state)
+
+    next_domain_state, _domain_reports, domain_had_error = _recompute_domains_with_exclusions(
+        current_domains,
+        excluded_ips,
+        current_domain_state,
+    )
+    manual_routes, _ = split_manual_and_domain_routes(current_routes, current_domain_state)
+    next_routes, blocked_routes = merge_manual_and_domain_routes(manual_routes, next_domain_state, excluded_ips)
+    removed_from_final = [route for route in current_routes if route not in next_routes]
+
+    try:
+        apply_result = execute_tailscale_set(next_routes, args.dry_run)
+    except WhiteRouteError as exc:
+        return print_error(str(exc))
+
+    if not args.dry_run:
+        write_state_if_needed(EXCLUDED_DOMAINS_FILE, next_excluded_domains, current_excluded_domains, args.dry_run)
+        write_excluded_ip_state(next_excluded_state, args.dry_run)
+        write_domain_route_state(next_domain_state, args.dry_run)
+        write_state_if_needed(ROUTES_FILE, next_routes, current_routes, args.dry_run)
+
+    print("Added excluded domains:" if not args.dry_run else "Excluded domains to add:")
+    bullet_lines(added_excluded_domains)
+    print()
+    print("Resolved excluded domains:")
+    if not excluded_reports:
+        print("- (none)")
+    for report in excluded_reports:
+        print(f"- {report.hostname}")
+        print("  IPv4:")
+        if report.ipv4s:
+            for ip_value in report.ipv4s:
+                print(f"  - {ip_value}")
+        else:
+            print("  - (none)")
+        print("  IPv6:")
+        if report.ipv6s:
+            for ip_value in report.ipv6s:
+                print(f"  - {ip_value}")
+        else:
+            print("  - (none)")
+
+    print()
+    print("Routes removed from final advertisement:")
+    bullet_lines(removed_from_final)
+    if blocked_routes:
+        print()
+        print("Blocked routes due to excluded IP overlap:")
+        bullet_lines(blocked_routes)
+
+    print()
+    print(f"Final route count: {len(next_routes)}")
+    print()
+    show_apply_summary("Would apply:" if args.dry_run else "Applied:", apply_result)
+    log_info(f"exclude-add processed {len(values)} value(s)")
+    return 1 if had_error or excluded_had_error or domain_had_error else 0
+
+
+def handle_exclude_list(_args: argparse.Namespace) -> int:
+    excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
+    excluded_state = read_excluded_ip_state()
+
+    print("Excluded domains:")
+    bullet_lines(excluded_domains)
+    print()
+    print("Resolved excluded IPs:")
+    if not excluded_state:
+        print("- (none)")
+    else:
+        for hostname in sorted(excluded_state):
+            print(f"- {hostname}")
+            ipv4s = excluded_state[hostname].get("ipv4", [])
+            ipv6s = excluded_state[hostname].get("ipv6", [])
+            print("  IPv4:")
+            if ipv4s:
+                for ip_value in ipv4s:
+                    print(f"  - {ip_value}")
+            else:
+                print("  - (none)")
+            print("  IPv6:")
+            if ipv6s:
+                for ip_value in ipv6s:
+                    print(f"  - {ip_value}")
+            else:
+                print("  - (none)")
+    log_info("exclude-list displayed excluded state")
+    return 0
+
+
+def handle_exclude_remove(args: argparse.Namespace) -> int:
+    require_root_for_mutation("exclude-remove", args.dry_run)
+    values = split_values(args.values)
+    if not values:
+        return print_error("No domains provided.")
+
+    if not args.dry_run:
+        ensure_state_files()
+
+    current_excluded_domains = read_lines(EXCLUDED_DOMAINS_FILE)
+    current_excluded_state = read_excluded_ip_state()
+    current_routes = read_routes()
+    current_domains = read_lines(DOMAINS_FILE)
+    current_domain_state = read_domain_route_state()
+
+    next_excluded_domains = list(current_excluded_domains)
+    removed_excluded_domains: list[str] = []
+    had_error = False
+    for value in values:
+        try:
+            hostname = normalize_hostname(value)
+        except WhiteRouteError as exc:
+            had_error = True
+            print(f"Error: {exc}", file=sys.stderr)
+            log_error(str(exc))
+            continue
+        if hostname in next_excluded_domains:
+            next_excluded_domains = [domain for domain in next_excluded_domains if domain != hostname]
+            removed_excluded_domains.append(hostname)
+        else:
+            print(f"Excluded domain not found: {hostname}")
+
+    next_excluded_state, _excluded_reports, excluded_had_error = resolve_excluded_domains(next_excluded_domains, current_excluded_state)
+    excluded_ips = excluded_ips_from_state(next_excluded_state)
+    next_domain_state, _domain_reports, domain_had_error = _recompute_domains_with_exclusions(
+        current_domains,
+        excluded_ips,
+        current_domain_state,
+    )
+
+    manual_routes, _ = split_manual_and_domain_routes(current_routes, current_domain_state)
+    next_routes, blocked_routes = merge_manual_and_domain_routes(manual_routes, next_domain_state, excluded_ips)
+
+    try:
+        apply_result = execute_tailscale_set(next_routes, args.dry_run)
+    except WhiteRouteError as exc:
+        return print_error(str(exc))
+
+    if not args.dry_run:
+        write_state_if_needed(EXCLUDED_DOMAINS_FILE, next_excluded_domains, current_excluded_domains, args.dry_run)
+        write_excluded_ip_state(next_excluded_state, args.dry_run)
+        write_domain_route_state(next_domain_state, args.dry_run)
+        write_state_if_needed(ROUTES_FILE, next_routes, current_routes, args.dry_run)
+
+    print("Removed excluded domains:" if not args.dry_run else "Excluded domains to remove:")
+    bullet_lines(removed_excluded_domains)
+    if blocked_routes:
+        print()
+        print("Blocked routes due to excluded IP overlap:")
+        bullet_lines(blocked_routes)
+    print()
+    print(f"Final route count: {len(next_routes)}")
+    print()
+    show_apply_summary("Would apply:" if args.dry_run else "Applied:", apply_result)
+    log_info(f"exclude-remove processed {len(values)} value(s)")
+    return 1 if had_error or excluded_had_error or domain_had_error else 0
 
 
 def parse_debug_prefs_routes(output: str) -> list[str] | None:
@@ -734,12 +1398,25 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("values", nargs="+", help="URL(s) or domain(s); comma-separated values are supported")
     add_parser.set_defaults(func=handle_add)
 
-    refresh_parser = subparsers.add_parser("refresh", help="re-resolve saved domains and add new routes")
+    refresh_parser = subparsers.add_parser("refresh", help="re-resolve saved domains/exclusions and rebuild routes")
     add_dry_run_argument(refresh_parser, suppress_default=True)
     refresh_parser.set_defaults(func=handle_refresh)
 
-    list_parser = subparsers.add_parser("list", help="show stored domains and routes")
+    list_parser = subparsers.add_parser("list", help="show stored domains, exclusions and routes")
     list_parser.set_defaults(func=handle_list)
+
+    exclude_add_parser = subparsers.add_parser("exclude-add", help="add excluded domain(s) or URL(s)")
+    add_dry_run_argument(exclude_add_parser, suppress_default=True)
+    exclude_add_parser.add_argument("values", nargs="+", help="URL(s) or domain(s); comma-separated values are supported")
+    exclude_add_parser.set_defaults(func=handle_exclude_add)
+
+    exclude_list_parser = subparsers.add_parser("exclude-list", help="show excluded domains and resolved excluded IPs")
+    exclude_list_parser.set_defaults(func=handle_exclude_list)
+
+    exclude_remove_parser = subparsers.add_parser("exclude-remove", help="remove excluded domain(s)")
+    add_dry_run_argument(exclude_remove_parser, suppress_default=True)
+    exclude_remove_parser.add_argument("values", nargs="+", help="domain(s); comma-separated values are supported")
+    exclude_remove_parser.set_defaults(func=handle_exclude_remove)
 
     apply_parser = subparsers.add_parser("apply", help="apply routes.txt to tailscale")
     add_dry_run_argument(apply_parser, suppress_default=True)

@@ -144,6 +144,7 @@ class ApprovalResult:
     hostname: str
     pending_routes: tuple[str, ...]
     desired_routes: tuple[str, ...]
+    previous_approved_routes: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -726,8 +727,13 @@ def _load_list_routes_table(warnings: WarningTracker) -> list[RouteNode]:
     return _parse_fixed_width_table(lines, header_index, header_line, warnings)
 
 
-def _load_route_nodes(warnings: WarningTracker) -> tuple[list[RouteNode], bool]:
+def _load_route_nodes(warnings: WarningTracker, *, prefer_table: bool = False) -> tuple[list[RouteNode], bool]:
     errors: list[str] = []
+    if prefer_table:
+        try:
+            return _load_list_routes_table(warnings), False
+        except ServerRoutesError as exc:
+            errors.append(str(exc))
     for command, route_only in (
         (["headscale", "nodes", "list-routes", "-o", "json"], False),
         (["headscale", "nodes", "list", "-o", "json"], True),
@@ -737,10 +743,11 @@ def _load_route_nodes(warnings: WarningTracker) -> tuple[list[RouteNode], bool]:
             return nodes, has_tags
         except (ServerRoutesError, json.JSONDecodeError) as exc:
             errors.append(str(exc))
-    try:
-        return _load_list_routes_table(warnings), False
-    except ServerRoutesError as exc:
-        errors.append(str(exc))
+    if not prefer_table:
+        try:
+            return _load_list_routes_table(warnings), False
+        except ServerRoutesError as exc:
+            errors.append(str(exc))
     raise ServerRoutesError("Unable to load Headscale routes.\n" + "\n".join(errors))
 
 
@@ -777,8 +784,7 @@ def _approve_node(node: RouteNode, *, dry_run: bool, verbose: bool = True) -> Ap
     if not node.id.isdigit():
         raise ServerRoutesError(f"Parsed node ID is not numeric: {node.id!r}")
     desired_routes = tuple(_dedupe_preserve_order(node.available))
-    if node.pending and not desired_routes:
-        raise ServerRoutesError(f"No available routes to approve for {node.id} {node.hostname}.")
+    needs_sync = desired_routes != tuple(_dedupe_preserve_order(node.approved))
     command = [
         "headscale",
         "nodes",
@@ -788,29 +794,65 @@ def _approve_node(node: RouteNode, *, dry_run: bool, verbose: bool = True) -> Ap
         f"--routes={_format_routes(desired_routes)}",
     ]
     if verbose:
-        if not node.pending:
+        if not needs_sync:
             print(f"No pending routes for {node.id} {node.hostname}.")
         else:
             print(f"Node: {node.id} {node.hostname}")
             print("Pending routes:")
-            for route in node.pending:
-                print(f"- {route}")
+            if node.pending:
+                for route in node.pending:
+                    print(f"- {route}")
+            else:
+                print("- (none)")
+            stale_routes = [route for route in node.approved if route not in set(desired_routes)]
+            print()
+            print("Routes to remove from approved:")
+            if stale_routes:
+                for route in stale_routes:
+                    print(f"- {route}")
+            else:
+                print("- (none)")
             print()
             print("Routes to keep approved:")
-            for route in desired_routes:
-                print(f"- {route}")
+            if desired_routes:
+                for route in desired_routes:
+                    print(f"- {route}")
+            else:
+                print("- (none)")
             print()
             print(("Would run:" if dry_run else "Running:") + f" {_command_text(command)}")
-    if not node.pending:
-        return ApprovalResult(node_id=node.id, hostname=node.hostname, pending_routes=(), desired_routes=desired_routes)
+    if not needs_sync:
+        return ApprovalResult(
+            node_id=node.id,
+            hostname=node.hostname,
+            pending_routes=(),
+            desired_routes=desired_routes,
+            previous_approved_routes=node.approved,
+        )
     if dry_run:
-        return ApprovalResult(node_id=node.id, hostname=node.hostname, pending_routes=node.pending, desired_routes=desired_routes)
+        return ApprovalResult(
+            node_id=node.id,
+            hostname=node.hostname,
+            pending_routes=node.pending,
+            desired_routes=desired_routes,
+            previous_approved_routes=node.approved,
+        )
     proc = _run_headscale(command)
     if proc.returncode != 0:
         raise ServerRoutesError(_failure_message(_command_text(command), proc))
     if verbose:
-        print(f"Approved {len(node.pending)} new route(s) for {node.id} {node.hostname}; keeping {len(desired_routes)} total route(s).")
-    return ApprovalResult(node_id=node.id, hostname=node.hostname, pending_routes=node.pending, desired_routes=desired_routes)
+        stale_count = len([route for route in node.approved if route not in set(desired_routes)])
+        print(
+            f"Synchronized {node.id} {node.hostname}: approved +{len(node.pending)} new route(s), "
+            f"removed {stale_count} stale route(s), keeping {len(desired_routes)} total route(s)."
+        )
+    return ApprovalResult(
+        node_id=node.id,
+        hostname=node.hostname,
+        pending_routes=node.pending,
+        desired_routes=desired_routes,
+        previous_approved_routes=node.approved,
+    )
 
 
 def _normalize_tag_set(tags: Iterable[str]) -> set[str]:
@@ -833,7 +875,7 @@ def _node_matches_include(node: RouteNode, config: RoutesConfig) -> bool:
 
 
 def _select_managed_nodes(nodes: Sequence[RouteNode], config: RoutesConfig, *, tags_available: bool) -> tuple[list[RouteNode], list[ExcludedNode]]:
-    if config.include_tags and not tags_available:
+    if config.include_tags and not tags_available and not config.include_nodes:
         raise ServerRoutesError("Tag-based filtering is configured, but Headscale tag metadata is unavailable.")
     eligible: list[RouteNode] = []
     excluded: list[ExcludedNode] = []
@@ -855,6 +897,8 @@ def _select_managed_nodes(nodes: Sequence[RouteNode], config: RoutesConfig, *, t
 
 def _route_is_excluded(route: str, exclude_cidrs: Sequence[str]) -> bool:
     route_net = ipaddress.ip_network(route, strict=False)
+    if route_net.num_addresses == 1 and route_net.network_address.is_unspecified:
+        return True
     for raw_cidr in exclude_cidrs:
         excluded_net = ipaddress.ip_network(raw_cidr, strict=False)
         if route_net.version != excluded_net.version:
@@ -1068,7 +1112,14 @@ def _replace_managed_acl_block(policy_text: str, acl_config: ACLConfig, routes: 
     if start_match and end_match:
         if start_match.start() >= end_match.start():
             raise ServerRoutesError("Managed ACL markers are out of order inside the acls array.")
-        new_inner = inner[: start_match.start()] + managed_block + inner[end_match.end() :]
+        prefix = inner[: start_match.start()]
+        suffix = inner[end_match.end() :]
+        prefix_body, _prefix_tail = _split_trailing_noise(prefix)
+        stripped_prefix = _strip_hujson_comments(prefix_body).strip()
+        separator = "\n"
+        if stripped_prefix:
+            separator = "\n\n" if stripped_prefix.endswith(",") else ",\n\n"
+        new_inner = prefix_body + separator + managed_block + suffix
     else:
         body, tail = _split_trailing_noise(inner)
         stripped = _strip_hujson_comments(body).strip()
@@ -1162,31 +1213,43 @@ def _require_root_for_apply(dry_run: bool) -> None:
 
 
 def _simulate_post_approval(nodes: Sequence[RouteNode], approvals: Sequence[ApprovalResult]) -> list[RouteNode]:
-    approved_ids = {result.node_id for result in approvals if result.pending_routes}
+    approval_map = {result.node_id: result for result in approvals if result.desired_routes != result.previous_approved_routes}
     result: list[RouteNode] = []
     for node in nodes:
-        if node.id in approved_ids:
-            result.append(node.with_approved_available())
+        approval = approval_map.get(node.id)
+        if approval is not None:
+            result.append(
+                RouteNode(
+                    id=node.id,
+                    hostname=node.hostname,
+                    tags=node.tags,
+                    approved=approval.desired_routes,
+                    available=node.available,
+                    serving=node.serving,
+                    pending=tuple(route for route in node.available if route not in set(approval.desired_routes)),
+                )
+            )
         else:
             result.append(node)
     return result
 
 
 def _build_apply_plan(config: AppConfig, *, dry_run: bool, warnings: WarningTracker) -> ApplyPlan:
-    initial_nodes, tags_available = _load_route_nodes(warnings)
+    prefer_table = bool(config.routes.include_nodes)
+    initial_nodes, tags_available = _load_route_nodes(warnings, prefer_table=prefer_table)
     if not tags_available and config.routes.exclude_tags:
         warnings.warn("Headscale tag metadata is unavailable; exclude_tags filtering is skipped and default-route detection is used instead.")
     eligible_nodes, excluded_nodes = _select_managed_nodes(initial_nodes, config.routes, tags_available=tags_available)
     approval_results: list[ApprovalResult] = []
     for node in eligible_nodes:
-        if not node.pending:
+        if tuple(_dedupe_preserve_order(node.available)) == tuple(_dedupe_preserve_order(node.approved)):
             continue
         approval_results.append(_approve_node(node, dry_run=dry_run, verbose=False))
     if dry_run:
         post_approval_nodes = _simulate_post_approval(initial_nodes, approval_results)
         tags_after = tags_available
     else:
-        post_approval_nodes, tags_after = _load_route_nodes(warnings)
+        post_approval_nodes, tags_after = _load_route_nodes(warnings, prefer_table=prefer_table)
     eligible_after, excluded_after = _select_managed_nodes(post_approval_nodes, config.routes, tags_available=tags_after)
     discovered_routes, included_routes, excluded_routes = _collect_acl_routes(eligible_after, config, excluded_after)
     policy_before = config.headscale.policy_path.read_text(encoding="utf-8")
@@ -1288,7 +1351,7 @@ def _print_summary(*, plan: ApplyPlan, policy_updated: bool, restarted: bool, ro
 def handle_list(_args: argparse.Namespace) -> int:
     warnings = WarningTracker()
     try:
-        nodes, _ = _load_route_nodes(warnings)
+        nodes, _ = _load_route_nodes(warnings, prefer_table=True)
     except ServerRoutesError as exc:
         return _error(str(exc))
     pending_nodes = [node for node in nodes if node.pending]
@@ -1305,7 +1368,7 @@ def handle_list(_args: argparse.Namespace) -> int:
 def handle_approve(args: argparse.Namespace) -> int:
     warnings = WarningTracker()
     try:
-        nodes, _ = _load_route_nodes(warnings)
+        nodes, _ = _load_route_nodes(warnings, prefer_table=True)
         node = _find_node(nodes, args.identifier)
         _approve_node(node, dry_run=args.dry_run, verbose=True)
     except ServerRoutesError as exc:
@@ -1316,7 +1379,7 @@ def handle_approve(args: argparse.Namespace) -> int:
 def handle_approve_all(args: argparse.Namespace) -> int:
     warnings = WarningTracker()
     try:
-        nodes, _ = _load_route_nodes(warnings)
+        nodes, _ = _load_route_nodes(warnings, prefer_table=True)
     except ServerRoutesError as exc:
         return _error(str(exc))
     pending_nodes = [node for node in nodes if node.pending]
