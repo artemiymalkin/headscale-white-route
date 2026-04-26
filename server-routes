@@ -1059,8 +1059,8 @@ def _replace_managed_acl_block(policy_text: str, acl_config: ACLConfig, routes: 
     inner = policy_text[open_index + 1 : close_index]
     item_indent = acl_indent + "  "
     managed_block = _render_managed_acl_block(acl_config, routes, item_indent=item_indent)
-    start_re = re.compile(rf"(?m)^[ \t]*//\s*{re.escape(acl_config.marker_start)}\s*$")
-    end_re = re.compile(rf"(?m)^[ \t]*//\s*{re.escape(acl_config.marker_end)}\s*$")
+    start_re = re.compile(rf"(?m)^[ \t]*//[ \t]*{re.escape(acl_config.marker_start)}[ \t]*$")
+    end_re = re.compile(rf"(?m)^[ \t]*//[ \t]*{re.escape(acl_config.marker_end)}[ \t]*$")
     start_match = start_re.search(inner)
     end_match = end_re.search(inner)
     if bool(start_match) != bool(end_match):
@@ -1082,10 +1082,21 @@ def _replace_managed_acl_block(policy_text: str, acl_config: ACLConfig, routes: 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
+    current_stat = None
+    try:
+        current_stat = path.stat()
+    except FileNotFoundError:
+        current_stat = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
             temp_path = Path(tmp.name)
             tmp.write(text)
+        if temp_path is not None and current_stat is not None:
+            os.chmod(temp_path, current_stat.st_mode)
+            try:
+                os.chown(temp_path, current_stat.st_uid, current_stat.st_gid)
+            except PermissionError:
+                pass
         os.replace(temp_path, path)
     finally:
         if temp_path is not None and temp_path.exists():
